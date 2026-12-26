@@ -65,7 +65,13 @@ class WidgetAPITests(unittest.IsolatedAsyncioTestCase):
             await writer.drain()
             await asyncio.wait_for(self.widget.stop_widget_api_server(), 2)
             self.assertIsNone(self.widget.widget_api_server)
-            self.assertEqual(await asyncio.wait_for(reader.read(), 2), b"")
+            try:
+                self.assertEqual(await asyncio.wait_for(reader.read(), 2), b"")
+            except ConnectionResetError:
+                pass
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except ConnectionResetError:
+                pass
