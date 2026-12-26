@@ -1,0 +1,35 @@
+services:
+  app:
+    image: ghcr.io/sunfing/flower-probe:1.7.0
+    container_name: flower-probe
+    restart: always
+    init: true
+    network_mode: host # 使用 Linux 宿主机网络，支持绑定指定网卡的 IPv4 地址
+    volumes:
+      # 部署前创建宿主目录，确保容器用户 10001:10001 可写。
+      - ./data:/data # 保存入口清单、探测结果与系统设置
+    environment:
+      # 默认由系统选择出口，多网卡或专用直连场景可填写本机 IPv4 地址。
+      PROBE_SOURCE_IP: "${PROBE_SOURCE_IP:-0.0.0.0}"
+      # 仅在 settings 缺少 candidate_ports 时初始化，默认 443，按优先级用逗号或空格分隔。
+      # 可在 Bot 内热改并持久化。仅用于发现和恢复，不覆盖已有入口端口。
+      PROBE_CANDIDATE_PORTS: "${PROBE_CANDIDATE_PORTS:-443}"
+      # 初始发现域名以逗号分隔，仅在 state.json 缺少 domains 时使用，空列表也会保留。
+      PROBE_DEFAULT_DOMAINS: "${PROBE_DEFAULT_DOMAINS:-}"
+      # 定时探测默认内置 30 分钟，延迟波动默认均衡档，可在 Bot /start -> 系统设置中热调
+      # 在 .env 或 Stack 环境变量中填写 Bot token、通知接收者和管理员的 Telegram 用户 ID。
+      TG_BOT_TOKEN: "${TG_BOT_TOKEN:?Set the Telegram bot token}"
+      TG_CHAT_ID: "${TG_CHAT_ID:?Set the Telegram chat ID}"
+      TG_ADMIN_ID: "${TG_ADMIN_ID:?Set the Telegram administrator user ID}"
+      # 可选：iOS Scriptable 小组件方案 A（Push 推送到 Cloudflare Worker + KV，零内网端口暴露）
+      WIDGET_PUSH_URL: "${WIDGET_PUSH_URL:-}"
+      WIDGET_PUSH_TOKEN: "${WIDGET_PUSH_TOKEN:-}"
+      # 可选：iOS Scriptable 小组件方案 B（容器内置只读 HTTP API，适合公网 VPS / 反代 / Tunnel / Tailscale）
+      # 默认关闭。使用同机反代时可设置为 127.0.0.1:18080，启用后必须设置令牌。
+      WIDGET_API_LISTEN: "${WIDGET_API_LISTEN:-}"
+      WIDGET_API_TOKEN: "${WIDGET_API_TOKEN:-}"
+    cap_drop:
+      - ALL
+    read_only: true
+    security_opt:
+      - no-new-privileges:true

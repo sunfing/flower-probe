@@ -1,0 +1,25 @@
+# 自用私有入口、本地运维备忘与运行态数据（严禁入库）
+targets.json
+AGENTS.local.md
+state.json
+state.tmp
+*.env
+.env*
+
+# Python 字节码与测试缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 临时文件、日志与编辑器产物
+*.tmp
+*.bak
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

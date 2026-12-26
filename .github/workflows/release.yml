@@ -1,0 +1,145 @@
+name: Publish Flower Probe
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.app.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check version and Python application
+        id: app
+        run: |
+          version=$(python -c 'from flower_probe.config import APP_VERSION; print(APP_VERSION)')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version"
+            exit 1
+          fi
+          grep -Fxq "    image: ghcr.io/sunfing/flower-probe:$version" compose.yaml
+          for script in widget/worker.js widget/FlowerProbeWidget.js; do
+            head -n 10 "$script" | grep -Fq "Flower Probe v$version "
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          python -m py_compile probe.py flower_probe/*.py flower_probe/bot/*.py tests/*.py
+          python -m unittest discover -s tests
+
+      - name: Check Scriptable syntax and Worker responses
+        run: |
+          node --input-type=module --check < widget/worker.js
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          const source = file => readFileSync('widget/' + file, 'utf8');
+          const AsyncFunction = (async () => {}).constructor;
+          new AsyncFunction(source('FlowerProbeWidget.js'));
+          const {default: worker} = await import('data:text/javascript;base64,' +
+            Buffer.from(source('worker.js')).toString('base64'));
+          const env = {PUSH_TOKEN: 'push', READ_TOKEN: 'read', FLOWER_KV: {get: async () => '{"targets":[]}'}};
+          for (const [path, status] of [['/healthz', 200], ['/', 401], ['/?token=read', 200],
+                                        ['/api/status?token=read', 200], ['/missing', 404]]) {
+            for (const method of ['GET', 'HEAD']) {
+              const response = await worker.fetch(new Request('https://example.org' + path, {method}), env);
+              assert.equal(response.status, status);
+              if (method === 'HEAD') assert.equal(await response.text(), '');
+              else assert.ok(await response.json());
+            }
+          }
+          JS
+
+      - name: Verify the effective Docker context
+        run: |
+          export CONTEXT_DIR="$RUNNER_TEMP/flower-context"
+          docker buildx build -f - --output "type=local,dest=$CONTEXT_DIR" . <<'DOCKER'
+          FROM scratch
+          COPY . /
+          DOCKER
+          python - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+          context = Path(os.environ["CONTEXT_DIR"])
+          files = list(context.rglob("*"))
+          if any(p.is_symlink() for p in files):
+              raise SystemExit("Symlink in Docker context")
+          actual = {p.relative_to(context).as_posix() for p in files if p.is_file()}
+          expected = set(subprocess.check_output(
+              ["git", "ls-files", "probe.py", "flower_probe"], text=True).splitlines())
+          if actual != expected or not all(re.fullmatch(
+                  r"probe\.py|flower_probe/(?:bot/)?[a-z_]+\.py", name) for name in actual):
+              raise SystemExit("Unexpected or missing Docker inputs; review .dockerignore")
+          sensitive = re.compile(
+              r"(?i)(?:[a-z]:[\\/]+users[\\/]|/(?:home|root|Users)/|\.workers\.dev|"
+              r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\d{6,}:[\w-]{24,}|gh[pousr]_\w{20,}|"
+              r"(?<![\d.])(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b)")
+          for name in sorted(actual | {"Dockerfile"}):
+              if name in actual and (context / name).read_bytes() != Path(name).read_bytes():
+                  raise SystemExit("Context differs from checkout")
+              if sensitive.search(Path(name).read_text(encoding="utf-8")):
+                  raise SystemExit(f"Potential private data in {name}")
+          PY
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/sunfing/flower-probe
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{major}},value=${{ needs.verify.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify.outputs.version }}
+            type=semver,pattern={{version}},value=${{ needs.verify.outputs.version }}
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Create or refresh GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          assets=(widget/worker.js widget/FlowerProbeWidget.js)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              -f tag_name="$tag" --jq .body > "$RUNNER_TEMP/notes.md"
+            gh release edit "$tag" --notes-file "$RUNNER_TEMP/notes.md"
+            gh release upload "$tag" --clobber "${assets[@]}"
+          else
+            gh release create "$tag" --verify-tag --generate-notes "${assets[@]}"
+          fi

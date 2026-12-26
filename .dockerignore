@@ -1,0 +1,29 @@
+# Deny everything by default, including .git/, .github/, tests/, widget/,
+# targets.json, state.json, *.env, .env*, AGENTS*.md, README.md and caches.
+**
+!probe.py
+!flower_probe/
+flower_probe/**
+!flower_probe/__init__.py
+!flower_probe/administration.py
+!flower_probe/app.py
+!flower_probe/config.py
+!flower_probe/discovery.py
+!flower_probe/health.py
+!flower_probe/network.py
+!flower_probe/probing.py
+!flower_probe/scheduler.py
+!flower_probe/state.py
+!flower_probe/stats.py
+!flower_probe/telegram.py
+!flower_probe/weekly.py
+!flower_probe/widget.py
+!flower_probe/bot/
+flower_probe/bot/**
+!flower_probe/bot/__init__.py
+!flower_probe/bot/formatting.py
+!flower_probe/bot/interactions.py
+!flower_probe/bot/management.py
+!flower_probe/bot/panels.py
+!flower_probe/bot/results.py
+!flower_probe/bot/weekly.py
