@@ -30,6 +30,8 @@ def _active_card(label, target, acc, avail_pct, avg_ms, ring24h=""):
         event_parts.append(deg_label)
     else:
         event_parts.append("波动 0 次")
+    if acc.get("unstable", 0) > 0:
+        event_parts.append(f"不稳定 {acc['unstable']} 次")
     if acc["outage_count"] > 0 or out_dur:
         out_label = f"离线 {acc['outage_count']} 次"
         if out_dur:
@@ -38,10 +40,10 @@ def _active_card(label, target, acc, avail_pct, avg_ms, ring24h=""):
     event_parts.append(f"IP 变动 {acc['ip_changes']} 次")
     ring_bar = format_ring_12_emoji(ring24h)
     if ring_bar:
-        card.append(f"├ 📌 {' · '.join(event_parts)}")
+        card.append(f"├ 📊 {' · '.join(event_parts)}")
         card.append(f"└ 📈 近24h：{ring_bar}")
     else:
-        card.append(f"└ 📌 {' · '.join(event_parts)}")
+        card.append(f"└ 📊 {' · '.join(event_parts)}")
     return "\n".join(card)
 
 

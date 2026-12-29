@@ -24,6 +24,8 @@ class Service(Configuration, Administration, Statistics, Discovery, ProbeService
         self.stop_requested = asyncio.Event()
         self.probe_task = None
         self.discover_task = None
+        self._probe_starting = False
+        self._discover_starting = False
         self.discover_lock = asyncio.Lock()
         self.started_at = time.monotonic()
         self.next_schedule_at = None
@@ -42,7 +44,10 @@ class Service(Configuration, Administration, Statistics, Discovery, ProbeService
         previous = {}
 
         def request_stop(signum, frame):
-            loop.call_soon_threadsafe(self.stop_requested.set)
+            try:
+                loop.call_soon_threadsafe(self.stop_requested.set)
+            except RuntimeError:
+                pass
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
@@ -60,7 +65,10 @@ class Service(Configuration, Administration, Statistics, Discovery, ProbeService
             await self.stop_widget_api_server()
         finally:
             await asyncio.gather(*tasks, return_exceptions=True)
-            self.save()
+            try:
+                self.save()
+            except OSError as exc:
+                log("ERROR", f"Failed to save state during shutdown: {exc}")
 
     async def run(self):
         widget_push_state = "on" if self.widget_push_url else "off"

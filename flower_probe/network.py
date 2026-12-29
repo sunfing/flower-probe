@@ -10,6 +10,30 @@ from datetime import datetime, timezone
 
 from .config import CHECK_TIMEOUT, CONCURRENCY, DOH_ENDPOINTS, ECS_SUBNETS, FAKE_IP_NET
 
+_UNREACHABLE_ERRNOS = frozenset(
+    code
+    for name in (
+        "ECONNREFUSED",
+        "ETIMEDOUT",
+        "ECONNRESET",
+        "EHOSTUNREACH",
+        "ENETUNREACH",
+        "ECONNABORTED",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def _historical_ips(network, history):
+    valid_hosts = sorted(
+        {
+            host
+            for host in (history or ())
+            if isinstance(host, int) and not isinstance(host, bool) and 0 <= host <= 255
+        }
+    )
+    return [str(network.network_address + host) for host in valid_hosts]
+
 
 def is_public_ipv4(value):
     try:
@@ -34,13 +58,22 @@ def doh_resolve_a(domain, ecs=None, timeout=5.0):
                 payload = json.loads(response.read().decode("utf-8"))
         except (OSError, ValueError):
             continue
+        if not isinstance(payload, dict):
+            continue
+        status = payload.get("Status")
+        if isinstance(status, bool) or status != 0:
+            continue
+        answers = payload.get("Answer")
+        if not isinstance(answers, list) or not answers:
+            continue
         ips = []
-        for answer in payload.get("Answer", []):
-            if answer.get("type") == 1:
+        for answer in answers:
+            if isinstance(answer, dict) and answer.get("type") == 1:
                 data = str(answer.get("data", "")).strip()
                 if is_public_ipv4(data):
                     ips.append(data)
-        return ips
+        if ips:
+            return ips
     return []
 
 
@@ -85,8 +118,7 @@ async def connect_ms(address, port, source):
         except TimeoutError:
             return None
         except OSError as exc:
-            if exc.errno in {errno.ECONNREFUSED, errno.ETIMEDOUT,
-                             errno.ECONNRESET, errno.EHOSTUNREACH}:
+            if exc.errno in _UNREACHABLE_ERRNOS:
                 return None
             raise
         return (loop.time() - started) * 1000
@@ -136,8 +168,7 @@ async def check_target(target, source):
     ]
     ranked.sort(key=lambda entry: (entry["ms"], int(ipaddress.IPv4Address(entry["ip"]))))
     status = "online" if ranked else "unstable" if candidates else "offline"
-    historical = [str(network.network_address + host)
-                  for host in sorted(target["history"])]
+    historical = _historical_ips(network, target.get("history", []))
     return {
         "status": status, "ranked": ranked, "history": historical,
         "cidr": target["cidr"], "port": port,
@@ -197,9 +228,7 @@ async def check_target_fast(target, known_ips, source):
     re_ranked, status = await recheck_online_ips(
         target, [{"ip": ip} for ip in ips], source
     )
-    historical = [
-        str(network.network_address + host) for host in sorted(target["history"])
-    ]
+    historical = _historical_ips(network, target.get("history", []))
     return {
         "status": status,
         "ranked": re_ranked,

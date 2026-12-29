@@ -3,7 +3,7 @@
 // icon-color: teal; icon-glyph: broadcast-tower;
 
 /**
- * Flower Probe v1.7.0 · iOS Scriptable 桌面小组件
+ * Flower Probe v1.7.1 · iOS Scriptable 桌面小组件
  *
  * 兼容两种数据通道（同一份脱敏 JSON 格式，不展示任何 IP）：
  *   - 方案 A（推荐）：Cloudflare Worker + KV 推送（apiUrl 填 https://你的worker域名/api/status）
@@ -27,8 +27,8 @@ const CONFIG = {
   staleMinutes: 15,
   // 建议刷新间隔（分钟，最终调度由 iOS 系统决定）
   refreshMinutes: 5,
-  // 网格展示上限
-  maxMediumCards: 6,
+  // 网格展示上限（默认 4 张确保 2×2 在各机型均不溢出；改为 6 时启用紧凑 3 行兜底）
+  maxMediumCards: 4,
   maxLargeRows: 7,
   // 在 Scriptable App 内直接运行时的预览尺寸："small" | "medium" | "large"
   previewFamily: "medium",
@@ -40,6 +40,19 @@ const cacheDir = fm.joinPath(fm.documentsDirectory(), "flower_probe_cache");
 if (!fm.fileExists(cacheDir)) fm.createDirectory(cacheDir);
 const cacheFile = fm.joinPath(cacheDir, "latest_snapshot.json");
 
+const MEDIUM_HEATMAP_WIDTH = 132;
+const LARGE_HEATMAP_WIDTH = 268;
+const CLOCK_SKEW_TOLERANCE_SEC = 300;
+
+const SERVER_ERROR_MESSAGES = {
+  unauthorized: "鉴权失败（401），请检查 token",
+  no_snapshot_yet: "尚未收到容器首次推送，请等待一轮探测完成",
+  kv_not_bound: "服务端 KV 未绑定（FLOWER_KV）",
+  kv_unavailable: "服务端存储暂时不可用，请稍后重试",
+  push_token_not_configured: "服务端未配置 PUSH_TOKEN",
+  method_not_allowed: "请求方法不被服务端允许",
+};
+
 function palette() {
   return {
     bg: Color.dynamic(new Color("#F5F7FB"), new Color("#121418")),
@@ -48,11 +61,16 @@ function palette() {
     cardErr: Color.dynamic(new Color("#FFF1F1"), new Color("#2A181A")),
     pillBg: Color.dynamic(new Color("#EBF0F7"), new Color("#222731")),
     text: Color.dynamic(new Color("#111827"), new Color("#F3F4F6")),
-    sub: Color.dynamic(new Color("#6B7280"), new Color("#9CA3AF")),
-    muted: Color.dynamic(new Color("#9CA3AF"), new Color("#6B7280")),
+    sub: Color.dynamic(new Color("#4B5563"), new Color("#9CA3AF")),
+    muted: Color.dynamic(new Color("#6B7280"), new Color("#8E96A4")),
+    // 状态圆点与热力条保留鲜亮色
     green: new Color("#34C759"),
     amber: new Color("#FF9500"),
     red: new Color("#FF3B30"),
+    // 小字号文本使用动态深浅色，提升浅色桌面对比度
+    greenText: Color.dynamic(new Color("#15803D"), new Color("#34C759")),
+    amberText: Color.dynamic(new Color("#B45309"), new Color("#FF9F0A")),
+    redText: Color.dynamic(new Color("#DC2626"), new Color("#FF453A")),
     // 中性半透明灰：同一张热力条在浅色白卡和深色暗卡上都能自然融合
     ringEmpty: new Color("#8E8E93", 0.22),
   };
@@ -71,7 +89,7 @@ function parseWidgetParam() {
   const filters =
     parts.length > 1
       ? parts[1]
-          .split(/[,，\s]+/)
+          .split(/[,，]+/)
           .map((s) => s.trim().toUpperCase())
           .filter(Boolean)
       : [];
@@ -89,7 +107,10 @@ function formatClock(unixSec) {
 }
 
 function formatCompactDuration(sec) {
-  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return "0s";
+  if (n < 1) return "<1s";
+  const s = Math.floor(n);
   if (s < 60) return `${s}s`;
   const mins = Math.floor(s / 60);
   if (mins < 60) return `${mins}m`;
@@ -100,7 +121,7 @@ function formatCompactDuration(sec) {
 }
 
 function formatMs(ms) {
-  if (typeof ms !== "number" || !Number.isFinite(ms)) return "--";
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "--";
   return ms >= 100 ? `${Math.round(ms)}ms` : `${ms.toFixed(1)}ms`;
 }
 
@@ -119,10 +140,29 @@ function statusColor(status, pal) {
   return pal.red;
 }
 
+function statusTextColor(status, pal) {
+  const norm = normalizeStatus(status);
+  if (norm === "online") return pal.greenText;
+  if (norm === "degraded") return pal.amberText;
+  if (norm === "pending") return pal.muted;
+  return pal.redText;
+}
+
 function isLongOffline(item) {
+  const hours = Number(CONFIG.collapseOfflineHours);
+  if (!Number.isFinite(hours) || hours <= 0) return false;
+  if (item.status === "error") return false;
   const norm = normalizeStatus(item.status);
-  const thresholdSec = Math.max(1, Number(CONFIG.collapseOfflineHours) || 24) * 3600;
+  const thresholdSec = hours * 3600;
   return norm === "offline" && Number(item.incident_sec || 0) >= thresholdSec;
+}
+
+function drawSpacerImage(width, height) {
+  const ctx = new DrawContext();
+  ctx.size = new Size(width, height);
+  ctx.opaque = false;
+  ctx.respectScreenScale = true;
+  return ctx.getImage();
 }
 
 function drawHeatmapImage(ringStr, width, height, pal) {
@@ -156,11 +196,26 @@ function drawHeatmapImage(ringStr, width, height, pal) {
   return ctx.getImage();
 }
 
+function makeFetchError(message, noCacheFallback = false) {
+  const err = new Error(message);
+  err.noCacheFallback = Boolean(noCacheFallback);
+  return err;
+}
+
+function isValidSnapshotObject(data) {
+  return Boolean(
+    data &&
+      typeof data === "object" &&
+      Array.isArray(data.targets) &&
+      data.targets.every((t) => t && typeof t === "object")
+  );
+}
+
 async function fetchSnapshot() {
   const apiUrl = String(CONFIG.apiUrl || "").trim();
   const token = String(CONFIG.token || "").trim();
-  if (!apiUrl || apiUrl.includes("your-worker.workers.dev")) {
-    throw new Error("请先在脚本顶部填写 apiUrl 和 token");
+  if (!apiUrl || apiUrl.includes("your-worker.workers.dev") || token === "YOUR_READ_TOKEN") {
+    throw makeFetchError("请先在脚本顶部填写 apiUrl 和 token", true);
   }
   const req = new Request(apiUrl);
   req.method = "GET";
@@ -173,20 +228,48 @@ async function fetchSnapshot() {
     headers.Authorization = `Bearer ${token}`;
   }
   req.headers = headers;
-  const json = await req.loadJSON();
-  const statusCode = req.response ? req.response.statusCode : 200;
-  if (statusCode === 401) {
-    throw new Error("鉴权失败（401），请检查 token");
+
+  const rawText = await req.loadString();
+  const statusCode =
+    req.response && typeof req.response.statusCode === "number" ? req.response.statusCode : 200;
+
+  let json = null;
+  let parseFailed = false;
+  try {
+    json = JSON.parse(rawText);
+  } catch (_err) {
+    parseFailed = true;
   }
-  if (statusCode === 503 && json && json.error === "no_snapshot_yet") {
-    throw new Error("尚未收到容器首次推送，请等待一轮探测完成");
+
+  const serverErrorCode =
+    json && typeof json === "object" && typeof json.error === "string" ? json.error : "";
+
+  if (statusCode === 401) {
+    throw makeFetchError(SERVER_ERROR_MESSAGES.unauthorized, true);
+  }
+  if (statusCode === 503 && serverErrorCode === "no_snapshot_yet") {
+    throw makeFetchError(SERVER_ERROR_MESSAGES.no_snapshot_yet, true);
+  }
+  if (
+    statusCode === 500 &&
+    (serverErrorCode === "kv_not_bound" || serverErrorCode === "push_token_not_configured")
+  ) {
+    throw makeFetchError(SERVER_ERROR_MESSAGES[serverErrorCode], true);
   }
   if (statusCode >= 400) {
-    throw new Error((json && json.error) || `HTTP ${statusCode}`);
+    const knownMsg = Object.prototype.hasOwnProperty.call(SERVER_ERROR_MESSAGES, serverErrorCode)
+      ? SERVER_ERROR_MESSAGES[serverErrorCode]
+      : `HTTP ${statusCode}`;
+    const noCache =
+      serverErrorCode === "kv_not_bound" ||
+      serverErrorCode === "push_token_not_configured" ||
+      serverErrorCode === "no_snapshot_yet";
+    throw makeFetchError(knownMsg, noCache);
   }
-  if (!json || !Array.isArray(json.targets)) {
-    throw new Error("返回数据格式异常");
+  if (parseFailed || !isValidSnapshotObject(json)) {
+    throw makeFetchError("返回数据格式异常", false);
   }
+
   json._fromCache = false;
   try {
     fm.writeString(cacheFile, JSON.stringify(json));
@@ -198,6 +281,9 @@ function loadCache() {
   if (!fm.fileExists(cacheFile)) return null;
   try {
     const data = JSON.parse(fm.readString(cacheFile));
+    if (!isValidSnapshotObject(data)) {
+      return null;
+    }
     data._fromCache = true;
     return data;
   } catch (_err) {
@@ -207,13 +293,17 @@ function loadCache() {
 
 function computeMeta(snapshot, filters) {
   let targets = Array.isArray(snapshot.targets) ? snapshot.targets.slice() : [];
+  let filterUnmatched = false;
   if (filters.length > 0) {
     const filtered = targets.filter((t) => {
       const lbl = String(t.label || "").toUpperCase();
       const name = String(t.display_name || t.name || "").toUpperCase();
       return filters.some((f) => lbl === f || name.includes(f));
     });
-    if (filtered.length > 0) targets = filtered;
+    targets = filtered;
+    if (filtered.length === 0) {
+      filterUnmatched = true;
+    }
   }
 
   let online = 0;
@@ -234,12 +324,27 @@ function computeMeta(snapshot, filters) {
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const updatedAt = Number(snapshot.updated_at || 0);
+  const rawUpdatedAt = Number(snapshot.updated_at);
+  const timeUnknown = !Number.isFinite(rawUpdatedAt) || rawUpdatedAt <= 0;
+  const updatedAt = timeUnknown ? 0 : rawUpdatedAt;
+
+  const rawReceivedAt = Number(snapshot.received_at);
+  const receivedAt = Number.isFinite(rawReceivedAt) && rawReceivedAt > 0 ? rawReceivedAt : 0;
+
   const fastInterval = Number(snapshot.fast_interval || 0);
+  const fullInterval = Number(snapshot.full_interval || 0);
   const minStaleSec = Math.max(60, Number(CONFIG.staleMinutes || 15) * 60);
-  const staleLimitSec = fastInterval > 0 ? Math.max(minStaleSec, fastInterval * 3) : Math.max(minStaleSec, 3600);
-  const ageSec = updatedAt > 0 ? Math.max(0, nowSec - updatedAt) : 0;
-  const probeStale = updatedAt > 0 && ageSec > staleLimitSec;
+  const staleLimitSec =
+    fastInterval > 0
+      ? Math.max(minStaleSec, fastInterval * 3)
+      : Math.max(minStaleSec, fullInterval > 0 ? fullInterval * 2 : 3600);
+
+  const clockSkew =
+    !timeUnknown &&
+    (updatedAt - nowSec > CLOCK_SKEW_TOLERANCE_SEC ||
+      (receivedAt > 0 && Math.abs(updatedAt - receivedAt) > CLOCK_SKEW_TOLERANCE_SEC));
+  const ageSec = !timeUnknown ? Math.max(0, nowSec - updatedAt) : 0;
+  const probeStale = !timeUnknown && !clockSkew && ageSec > staleLimitSec;
 
   return {
     targets,
@@ -248,7 +353,11 @@ function computeMeta(snapshot, filters) {
     counts: { online, degraded, offline, total: targets.length },
     updatedAt,
     ageSec,
+    staleLimitSec,
     probeStale,
+    timeUnknown,
+    clockSkew,
+    filterUnmatched,
     fromCache: Boolean(snapshot._fromCache),
   };
 }
@@ -262,7 +371,7 @@ function createErrorWidget(errMsg, titleText) {
 
   const head = w.addText(`📡 ${titleText}`);
   head.font = Font.boldSystemFont(13);
-  head.textColor = pal.red;
+  head.textColor = pal.redText;
   w.addSpacer(6);
 
   const body = w.addText(String(errMsg));
@@ -323,15 +432,21 @@ function addHeader(w, titleText, meta, pal, compact) {
 
   let statusLabel = formatClock(meta.updatedAt);
   let statusTint = pal.muted;
-  if (meta.fromCache && meta.probeStale) {
+  if (meta.timeUnknown) {
+    statusLabel = meta.fromCache ? (compact ? "缓存·未知" : "缓存·时间未知") : "时间未知";
+    statusTint = pal.amberText;
+  } else if (meta.clockSkew) {
+    statusLabel = meta.fromCache ? (compact ? "缓存·偏移" : "缓存·时钟偏移") : "时钟偏移";
+    statusTint = pal.amberText;
+  } else if (meta.fromCache && meta.probeStale) {
     statusLabel = compact ? "缓存·失联" : `缓存·失联 ${formatCompactDuration(meta.ageSec)}`;
-    statusTint = pal.red;
+    statusTint = pal.redText;
   } else if (meta.fromCache) {
     statusLabel = `缓存 ${statusLabel}`;
-    statusTint = pal.amber;
+    statusTint = pal.amberText;
   } else if (meta.probeStale) {
     statusLabel = `失联 ${formatCompactDuration(meta.ageSec)}`;
-    statusTint = pal.red;
+    statusTint = pal.redText;
   }
 
   const tag = top.addText(statusLabel);
@@ -399,11 +514,14 @@ function buildSmallWidget(w, titleText, meta, pal) {
 
   if (shown.length === 0) {
     w.addSpacer();
-    const empty = w.addText(
-      meta.collapsed.length ? `全部 ${meta.collapsed.length} 项长期离线` : "暂无启用入口"
-    );
+    const emptyText = meta.filterUnmatched
+      ? "未匹配筛选入口"
+      : meta.collapsed.length
+        ? `全部 ${meta.collapsed.length} 项长期离线`
+        : "暂无启用入口";
+    const empty = w.addText(emptyText);
     empty.font = Font.mediumSystemFont(11);
-    empty.textColor = meta.collapsed.length ? pal.red : pal.sub;
+    empty.textColor = !meta.filterUnmatched && meta.collapsed.length ? pal.redText : pal.sub;
     empty.centerAlignText();
     w.addSpacer();
     return;
@@ -429,14 +547,16 @@ function buildSmallWidget(w, titleText, meta, pal) {
     row.addSpacer();
 
     let metric = formatMs(item.best_ms);
-    if (norm === "offline") {
+    if (item.status === "error") {
+      metric = "异常";
+    } else if (norm === "offline") {
       metric = item.incident_sec ? `离线 ${formatCompactDuration(item.incident_sec)}` : "离线";
     } else if (norm === "pending") {
       metric = "待测";
     }
     const val = row.addText(metric);
     val.font = Font.semiboldRoundedSystemFont(11);
-    val.textColor = norm === "online" ? pal.sub : statusColor(item.status, pal);
+    val.textColor = norm === "online" ? pal.sub : statusTextColor(item.status, pal);
     val.lineLimit = 1;
 
     if (i < shown.length - 1) w.addSpacer(3);
@@ -473,13 +593,16 @@ function buildMediumCard(parent, item, pal, compactCard) {
   row1.addSpacer();
 
   let rightText = formatMs(item.best_ms);
-  let rightColor = pal.green;
-  if (norm === "degraded") {
+  let rightColor = pal.greenText;
+  if (item.status === "error") {
+    rightText = "异常";
+    rightColor = pal.redText;
+  } else if (norm === "degraded") {
     rightText = typeof item.best_ms === "number" ? formatMs(item.best_ms) : "波动";
-    rightColor = pal.amber;
+    rightColor = pal.amberText;
   } else if (norm === "offline") {
     rightText = item.incident_sec ? `离 ${formatCompactDuration(item.incident_sec)}` : "离线";
-    rightColor = pal.red;
+    rightColor = pal.redText;
   } else if (norm === "pending") {
     rightText = "待测";
     rightColor = pal.muted;
@@ -508,6 +631,9 @@ function buildMediumCard(parent, item, pal, compactCard) {
   } else if (norm === "degraded") {
     subLeft = item.reason || "波动";
     subRight = item.incident_sec ? formatCompactDuration(item.incident_sec) : `${Number(item.online_ips || 0)} IP`;
+  } else if (item.status === "error") {
+    subLeft = item.reason || "探测异常";
+    subRight = item.incident_sec ? formatCompactDuration(item.incident_sec) : "";
   } else if (norm === "offline") {
     subLeft = item.reason || "全段未连通";
     subRight = "0 IP";
@@ -517,7 +643,7 @@ function buildMediumCard(parent, item, pal, compactCard) {
 
   const sl = row2.addText(subLeft);
   sl.font = Font.systemFont(9);
-  sl.textColor = norm === "online" ? pal.sub : statusColor(item.status, pal);
+  sl.textColor = norm === "online" ? pal.sub : statusTextColor(item.status, pal);
   sl.lineLimit = 1;
 
   if (subRight) {
@@ -531,9 +657,9 @@ function buildMediumCard(parent, item, pal, compactCard) {
   card.addSpacer(compactCard ? 3 : 4);
 
   // 第三行：24h 质量热力条
-  const img = drawHeatmapImage(item.ring24h, 138, compactCard ? 5 : 6, pal);
+  const img = drawHeatmapImage(item.ring24h, MEDIUM_HEATMAP_WIDTH, compactCard ? 5 : 6, pal);
   const imgEl = card.addImage(img);
-  imgEl.imageSize = new Size(138, compactCard ? 5 : 6);
+  imgEl.imageSize = new Size(MEDIUM_HEATMAP_WIDTH, compactCard ? 5 : 6);
   imgEl.resizable = true;
 }
 
@@ -546,9 +672,12 @@ function buildMediumWidget(w, titleText, meta, pal) {
   const overflowCount = Math.max(0, meta.active.length - visible.length);
   if (visible.length === 0) {
     w.addSpacer();
-    const empty = w.addText(
-      meta.collapsed.length > 0 ? "当前无在线/波动入口，全部处于长期离线状态" : "暂无启用的监控入口"
-    );
+    const emptyText = meta.filterUnmatched
+      ? "未匹配筛选入口"
+      : meta.collapsed.length > 0
+        ? "当前无在线/波动入口，全部处于长期离线状态"
+        : "暂无启用的监控入口";
+    const empty = w.addText(emptyText);
     empty.font = Font.mediumSystemFont(12);
     empty.textColor = pal.sub;
     empty.centerAlignText();
@@ -572,11 +701,17 @@ function buildMediumWidget(w, titleText, meta, pal) {
     if (rightItem) {
       buildMediumCard(row, rightItem, pal, compactCard);
     } else {
-      // 奇数项时保持两列视觉对称
+      // 奇数项时用与左卡相同的边距和透明宽基准占位，防止右侧塌缩导致左卡拉宽
       const placeholder = row.addStack();
       placeholder.layoutVertically();
       placeholder.setPadding(compactCard ? 5 : 7, 8, compactCard ? 5 : 7, 8);
-      placeholder.addSpacer();
+      const phLine = placeholder.addStack();
+      phLine.layoutHorizontally();
+      phLine.addSpacer();
+      const phImg = drawSpacerImage(MEDIUM_HEATMAP_WIDTH, 1);
+      const phImgEl = placeholder.addImage(phImg);
+      phImgEl.imageSize = new Size(MEDIUM_HEATMAP_WIDTH, 1);
+      phImgEl.resizable = true;
     }
 
     if (r < rowsCount - 1) w.addSpacer(6);
@@ -597,9 +732,12 @@ function buildLargeWidget(w, titleText, meta, pal) {
   const overflowCount = Math.max(0, meta.active.length - visible.length);
   if (visible.length === 0) {
     w.addSpacer();
-    const empty = w.addText(
-      meta.collapsed.length > 0 ? "所有入口均处于长期离线状态" : "暂无启用的监控入口"
-    );
+    const emptyText = meta.filterUnmatched
+      ? "未匹配筛选入口"
+      : meta.collapsed.length > 0
+        ? "所有入口均处于长期离线状态"
+        : "暂无启用的监控入口";
+    const empty = w.addText(emptyText);
     empty.font = Font.mediumSystemFont(13);
     empty.textColor = pal.sub;
     empty.centerAlignText();
@@ -652,6 +790,9 @@ function buildLargeWidget(w, titleText, meta, pal) {
     } else if (norm === "degraded") {
       const dur = item.incident_sec ? ` · ${formatCompactDuration(item.incident_sec)}` : "";
       detail = `${item.reason || "波动"}${dur}`;
+    } else if (item.status === "error") {
+      const dur = item.incident_sec ? ` · ${formatCompactDuration(item.incident_sec)}` : "";
+      detail = `${item.reason || "探测异常"}${dur}`;
     } else if (norm === "offline") {
       detail = item.incident_sec ? `离线 ${formatCompactDuration(item.incident_sec)}` : "离线";
     } else {
@@ -661,7 +802,7 @@ function buildLargeWidget(w, titleText, meta, pal) {
     if (detail) {
       const det = line.addText(detail);
       det.font = Font.systemFont(10);
-      det.textColor = norm === "online" ? pal.sub : statusColor(item.status, pal);
+      det.textColor = norm === "online" ? pal.sub : statusTextColor(item.status, pal);
       det.lineLimit = 1;
       line.addSpacer(7);
     }
@@ -669,14 +810,14 @@ function buildLargeWidget(w, titleText, meta, pal) {
     const msText = norm === "online" || norm === "degraded" ? formatMs(item.best_ms) : "--";
     const msEl = line.addText(msText);
     msEl.font = Font.boldRoundedSystemFont(12);
-    msEl.textColor = statusColor(item.status, pal);
+    msEl.textColor = statusTextColor(item.status, pal);
     msEl.lineLimit = 1;
 
     card.addSpacer(tight ? 4 : 5);
 
-    const img = drawHeatmapImage(item.ring24h, 286, tight ? 6 : 8, pal);
+    const img = drawHeatmapImage(item.ring24h, LARGE_HEATMAP_WIDTH, tight ? 6 : 8, pal);
     const imgEl = card.addImage(img);
-    imgEl.imageSize = new Size(286, tight ? 6 : 8);
+    imgEl.imageSize = new Size(LARGE_HEATMAP_WIDTH, tight ? 6 : 8);
     imgEl.resizable = true;
 
     if (i < visible.length - 1) w.addSpacer(tight ? 5 : 6);
@@ -711,7 +852,7 @@ try {
   try {
     snapshot = await fetchSnapshot();
   } catch (err) {
-    const cached = loadCache();
+    const cached = err && err.noCacheFallback ? null : loadCache();
     if (cached) {
       snapshot = cached;
     } else {

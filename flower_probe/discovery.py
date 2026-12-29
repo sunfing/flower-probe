@@ -8,6 +8,12 @@ from .network import detect_port, discover_cidrs
 
 
 class Discovery:
+    def is_discover_busy(self):
+        return bool(
+            getattr(self, "_discover_starting", False)
+            or (self.discover_task and not self.discover_task.done())
+        )
+
     async def discover(self, manual=False, *, reply_chat_id=None, reply_to=None):
         async with self.discover_lock:
             target_chat = self.telegram.admin if reply_chat_id is None else reply_chat_id
@@ -19,7 +25,6 @@ class Discovery:
             started = time.monotonic()
             log("INFO", f"Starting {'manual' if manual else 'scheduled'} domain discovery ({len(domains)} domains)")
             discovered = await discover_cidrs(domains)
-            elapsed = time.monotonic() - started
             existing_by_cidr = {
                 target["cidr"]: label
                 for label, target in self.state["targets"].items()
@@ -72,7 +77,9 @@ class Discovery:
                     added.append((label, targets[label], info, detected))
                 if added:
                     self.commit(proposed)
+                    self.schedule_widget_push(reason="discover")
 
+            elapsed = time.monotonic() - started
             log(
                 "INFO",
                 f"Discovery done in {elapsed:.2f}s: total={len(discovered)} "
@@ -86,19 +93,36 @@ class Discovery:
             return [label for label, _, _, _ in added]
 
     async def restore_target(self, cidr):
-        network = ipaddress.IPv4Network(cidr)
-        sample_ips = [str(network.network_address + host) for host in (1, 2, 5, 10)]
-        port, _ = await detect_port(sample_ips, self.source, self.candidate_ports)
-        proposed = copy.deepcopy(self.state)
-        proposed["ignored_cidrs"] = [c for c in proposed["ignored_cidrs"] if c != cidr]
-        label = next_auto_label(proposed["targets"])
-        proposed["targets"][label] = {
-            "name": "待命名",
-            "cidr": cidr,
-            "port": port,
-            "history": [],
-            "enabled": True,
-        }
-        self.commit(proposed)
-        log("INFO", f"Restored ignored CIDR {cidr} as {label}:{port}")
-        return label, port
+        async with self.discover_lock:
+            network = ipaddress.IPv4Network(cidr)
+            if network.prefixlen != 24:
+                raise ValueError("仅支持 /24 网段")
+            normalized_cidr = str(network)
+            if normalized_cidr not in self.state.get("ignored_cidrs", []):
+                raise ValueError("该网段不在忽略列表中")
+            if any(target.get("cidr") == normalized_cidr for target in self.state["targets"].values()):
+                raise ValueError("该网段已在监控列表中")
+            if len(self.state["targets"]) >= MAX_TARGETS:
+                raise ValueError("入口清单已达上限")
+            sample_ips = [str(network.network_address + host) for host in (1, 2, 5, 10)]
+            port, _ = await detect_port(sample_ips, self.source, self.candidate_ports)
+            proposed = copy.deepcopy(self.state)
+            if normalized_cidr not in proposed.get("ignored_cidrs", []):
+                raise ValueError("该网段不在忽略列表中")
+            if any(target.get("cidr") == normalized_cidr for target in proposed["targets"].values()):
+                raise ValueError("该网段已在监控列表中")
+            if len(proposed["targets"]) >= MAX_TARGETS:
+                raise ValueError("入口清单已达上限")
+            proposed["ignored_cidrs"] = [c for c in proposed["ignored_cidrs"] if c != normalized_cidr]
+            label = next_auto_label(proposed["targets"])
+            proposed["targets"][label] = {
+                "name": "待命名",
+                "cidr": normalized_cidr,
+                "port": port,
+                "history": [],
+                "enabled": True,
+            }
+            self.commit(proposed)
+            self.schedule_widget_push(reason="target:restore")
+            log("INFO", f"Restored ignored CIDR {normalized_cidr} as {label}:{port}")
+            return label, port

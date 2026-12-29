@@ -8,38 +8,155 @@ import urllib.request
 from .config import log
 
 
+_SIMPLE_HTML_TAG_RE = re.compile(r"<(/?)(b|i|u|s|code|pre)>", re.IGNORECASE)
+_HTML_ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#x[0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+
+
+def _update_open_tags(open_tags, fragment):
+    stack = list(open_tags)
+    for match in _SIMPLE_HTML_TAG_RE.finditer(fragment):
+        closing = bool(match.group(1))
+        tag = match.group(2).lower()
+        if not closing:
+            stack.append(tag)
+        else:
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx] == tag:
+                    del stack[idx]
+                    break
+    return stack
+
+
+def _opening_tags(open_tags):
+    return "".join(f"<{tag}>" for tag in open_tags)
+
+
+def _closing_tags(open_tags):
+    return "".join(f"</{tag}>" for tag in reversed(open_tags))
+
+
+def _safe_split_index(line, pos, end, length):
+    if end >= length:
+        return length
+    last_lt = line.rfind("<", pos, end)
+    last_gt = line.rfind(">", pos, end)
+    if last_lt > last_gt and last_lt > pos:
+        next_gt = line.find(">", end, min(length, last_lt + 32))
+        if next_gt != -1:
+            end = last_lt
+    search_start = max(pos, end - 12)
+    last_amp = line.rfind("&", search_start, end)
+    if last_amp > pos:
+        match = _HTML_ENTITY_RE.match(line, last_amp)
+        if match and match.end() > end:
+            end = last_amp
+    return end
+
+
+def _split_oversized_line(line, limit, open_tags):
+    pos = 0
+    length = len(line)
+    while pos < length:
+        prefix = _opening_tags(open_tags)
+        budget = limit - len(prefix)
+        if budget <= 0:
+            end = min(length, pos + max(1, limit))
+            piece = line[pos:end]
+            open_tags = _update_open_tags(open_tags, piece)
+            yield prefix + piece + _closing_tags(open_tags), open_tags
+            pos = end
+            continue
+
+        end = min(length, pos + budget)
+        end = _safe_split_index(line, pos, end, length)
+        candidate_tags = _update_open_tags(open_tags, line[pos:end])
+        suffix = _closing_tags(candidate_tags)
+        while end > pos and len(prefix) + (end - pos) + len(suffix) > limit:
+            overflow = (len(prefix) + (end - pos) + len(suffix)) - limit
+            end = max(pos, end - overflow)
+            if end > pos:
+                end = _safe_split_index(line, pos, end, length)
+            candidate_tags = _update_open_tags(open_tags, line[pos:end])
+            suffix = _closing_tags(candidate_tags)
+        if end == pos:
+            end = min(length, pos + 1)
+            candidate_tags = _update_open_tags(open_tags, line[pos:end])
+            suffix = _closing_tags(candidate_tags)
+        yield prefix + line[pos:end] + suffix, candidate_tags
+        open_tags = candidate_tags
+        pos = end
+
+
 def text_pages(text, limit=3500):
     blocks = text.split("\n\n")
     page = []
+    page_open_tags = []
+    page_prefix = ""
     size = 0
+
+    def flush_page():
+        nonlocal page, page_prefix, size
+        out = page_prefix + "\n\n".join(page) + _closing_tags(page_open_tags)
+        page = []
+        page_prefix = _opening_tags(page_open_tags)
+        size = 0
+        return out
+
     for block in blocks:
-        if len(block) > limit:
-            if page:
-                yield "\n\n".join(page)
-                page = []
-                size = 0
-            chunk = []
-            chunk_size = 0
-            for line in block.splitlines():
-                if chunk and chunk_size + len(line) + 1 > limit:
-                    yield "\n".join(chunk)
-                    chunk = []
-                    chunk_size = 0
-                chunk.append(line)
-                chunk_size += len(line) + 1
-            if chunk:
-                yield "\n".join(chunk)
-            continue
+        block_tags = _update_open_tags(page_open_tags, block)
+        block_suffix = _closing_tags(block_tags)
         sep = 2 if page else 0
-        if page and size + sep + len(block) > limit:
-            yield "\n\n".join(page)
-            page = []
-            size = 0
-            sep = 0
-        page.append(block)
-        size += sep + len(block)
+        if page and len(page_prefix) + size + sep + len(block) + len(block_suffix) <= limit:
+            page.append(block)
+            size += sep + len(block)
+            page_open_tags = block_tags
+            continue
+
+        if page:
+            yield flush_page()
+            block_tags = _update_open_tags(page_open_tags, block)
+            block_suffix = _closing_tags(block_tags)
+
+        if len(page_prefix) + len(block) + len(block_suffix) <= limit:
+            page = [block]
+            size = len(block)
+            page_open_tags = block_tags
+            continue
+
+        chunk = []
+        chunk_prefix = _opening_tags(page_open_tags)
+        chunk_size = 0
+        for line in block.split("\n"):
+            line_tags = _update_open_tags(page_open_tags, line)
+            line_suffix = _closing_tags(line_tags)
+            line_sep = 1 if chunk else 0
+            if chunk and len(chunk_prefix) + chunk_size + line_sep + len(line) + len(line_suffix) <= limit:
+                chunk.append(line)
+                chunk_size += line_sep + len(line)
+                page_open_tags = line_tags
+                continue
+            if chunk:
+                yield chunk_prefix + "\n".join(chunk) + _closing_tags(page_open_tags)
+                chunk = []
+                chunk_prefix = _opening_tags(page_open_tags)
+                chunk_size = 0
+                line_tags = _update_open_tags(page_open_tags, line)
+                line_suffix = _closing_tags(line_tags)
+            if len(chunk_prefix) + len(line) + len(line_suffix) <= limit:
+                chunk = [line]
+                chunk_size = len(line)
+                page_open_tags = line_tags
+            else:
+                for piece, new_tags in _split_oversized_line(line, limit, page_open_tags):
+                    yield piece
+                    page_open_tags = new_tags
+                chunk_prefix = _opening_tags(page_open_tags)
+        if chunk:
+            yield chunk_prefix + "\n".join(chunk) + _closing_tags(page_open_tags)
+        page_prefix = _opening_tags(page_open_tags)
+
     if page:
-        yield "\n\n".join(page)
+        yield flush_page()
 
 
 class Telegram:
@@ -76,13 +193,21 @@ class Telegram:
                 retry_after = None
                 try:
                     body = json.loads(exc.read().decode("utf-8", "replace"))
-                    desc = body.get("description", "")
-                    if desc:
-                        detail = f" ({desc})"
-                    if exc.code == 429:
-                        retry_after = body.get("parameters", {}).get("retry_after")
+                    if isinstance(body, dict):
+                        desc = body.get("description", "")
+                        if desc:
+                            detail = f" ({desc})"
+                        if exc.code == 429:
+                            params = body.get("parameters")
+                            if isinstance(params, dict):
+                                retry_after = params.get("retry_after")
                 except Exception:
                     pass
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
                 return None, (f"Telegram {method} failed with HTTP {exc.code}{detail}", retry_after)
             except (OSError, ValueError, KeyError) as exc:
                 return None, (f"Telegram {method} request failed: {type(exc).__name__}", None)
@@ -92,7 +217,12 @@ class Telegram:
             if err is None:
                 return result
             err_msg, retry_after = err
-            if attempt == 0 and isinstance(retry_after, (int, float)) and 0 < retry_after <= 10:
+            if (
+                attempt == 0
+                and isinstance(retry_after, (int, float))
+                and not isinstance(retry_after, bool)
+                and 0 < retry_after <= 10
+            ):
                 log("WARN", f"{err_msg}; retrying after {retry_after}s")
                 await asyncio.sleep(retry_after)
                 continue

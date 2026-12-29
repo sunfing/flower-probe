@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from flower_probe import probing
+from flower_probe.bot.formatting import cidr_fingerprint
 from flower_probe.bot.results import ProbePresentation
 
 
@@ -92,7 +93,10 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         self.recheck.return_value = (self.sample["ranked"], "online")
         await self.service.probe(["A", "B"], manual=False)
         call = self.service.telegram.send.await_args
-        self.assertEqual(call.kwargs["buttons"][0][0]["callback_data"], "pin_alert:A:5")
+        self.assertEqual(
+            call.kwargs["buttons"][0][0]["callback_data"],
+            f"pin_alert:A:5:{cidr_fingerprint(self.target['cidr'])}",
+        )
         self.assertLess(call.args[0].index("<code>B</code>"), call.args[0].index("<code>A</code>"))
         self.assertEqual(state["notified"]["A"], ["online", [self.ip]])
 
@@ -102,3 +106,111 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.state["notified"], {})
         self.assertEqual(self.service.state["results"]["A"], self.sample)
         self.assertEqual(self.target["history"], [5])
+
+    async def test_is_probe_busy_and_start_probe_background_guard(self):
+        self.assertFalse(self.service.is_probe_busy())
+        self.service._probe_starting = True
+        self.assertTrue(self.service.is_probe_busy())
+        self.assertFalse(self.service.start_probe_background("A"))
+        self.service._probe_starting = False
+        self.assertFalse(self.service.is_probe_busy())
+
+        self.service.probe_task = SimpleNamespace(done=lambda: False)
+        self.assertTrue(self.service.is_probe_busy())
+        self.assertFalse(self.service.start_probe_background("A"))
+
+        self.service.probe_task = SimpleNamespace(done=lambda: True)
+        self.assertFalse(self.service.is_probe_busy())
+
+    async def test_save_state_oserror_does_not_abort_round_or_delivery(self):
+        self.service.state["targets"]["B"] = {"history": [], "cidr": "203.0.114.0/24", "port": 443}
+        sample_b = {
+            "status": "online", "cidr": "203.0.114.0/24", "port": 443,
+            "ranked": [{"ip": "203.0.114.7", "ms": 12, "successes": 3}],
+            "time": "2026-12-23T11:00:01+00:00",
+        }
+        self.full.side_effect = [self.sample, sample_b]
+        self.save.side_effect = OSError("read-only filesystem")
+
+        await self.service.probe(["A", "B"], manual=False)
+
+        self.assertEqual(self.service.state["results"]["A"], self.sample)
+        self.assertEqual(self.service.state["results"]["B"], sample_b)
+        self.service.telegram.send.assert_awaited_once()
+        self.assertEqual(self.service.state["notified"]["A"], ["online", [self.ip]])
+        self.assertEqual(self.service.state["notified"]["B"], ["online", ["203.0.114.7"]])
+        error_logs = [c.args for c in probing.log.call_args_list if c.args and c.args[0] == "ERROR"]
+        self.assertGreaterEqual(len(error_logs), 2)
+
+    async def test_renaming_target_name_during_probe_keeps_result(self):
+        self.target["name"] = "旧名称"
+
+        async def rename_during_check(*args):
+            self.target["name"] = "新名称"
+            return self.sample
+
+        self.full.side_effect = rename_during_check
+        await self.service.probe(["A"], manual=False)
+        self.assertEqual(self.service.state["results"]["A"], self.sample)
+        self.service.telegram.send.assert_awaited_once()
+        sent_text = self.service.telegram.send.await_args.args[0]
+        self.assertIn("新名称", sent_text)
+        self.assertNotIn("旧名称", sent_text)
+
+    async def test_recovery_recheck_oserror_reverts_to_previous_status(self):
+        self.service.state["notified"]["A"] = ["offline", []]
+        self.service.state["incident_since"] = {"A": "2026-12-23T10:00:00+00:00"}
+        self.recheck.side_effect = OSError("network unreachable")
+
+        await self.service.probe(["A"], manual=False)
+
+        self.assertEqual(self.service.state["results"]["A"]["status"], "offline")
+        self.assertEqual(self.service.state["results"]["A"]["ranked"], [])
+        self.assertEqual(self.service.state["notified"]["A"], ["offline", []])
+        self.assertEqual(self.target["history"], [])
+        self.assertIn("A", self.service.state["incident_since"])
+        self.service.telegram.send.assert_not_awaited()
+
+    async def test_degradation_recheck_oserror_suppresses_unconfirmed_degradation(self):
+        self.service.latency_profile = "balanced"
+        self.service.state["notified"]["A"] = ["online", [self.ip]]
+        self.service.state["baselines"] = {"A": 15.0}
+        self.sample["ranked"] = [{"ip": self.ip, "ms": 200.0, "successes": 3}]
+        self.recheck.side_effect = OSError("socket error")
+
+        await self.service.probe(["A"], manual=False)
+
+        self.assertEqual(self.service.state["results"]["A"]["status"], "online")
+        self.assertEqual(self.service.state["baselines"]["A"], 15.0)
+        self.service.telegram.send.assert_not_awaited()
+
+    async def test_degradation_recheck_also_rechecks_dropped_previous_ip(self):
+        self.service.latency_profile = "balanced"
+        old_ip = "203.0.113.1"
+        slow_new_ip = "203.0.113.2"
+        self.service.state["notified"]["A"] = ["online", [old_ip]]
+        self.service.state["baselines"] = {"A": 15.0}
+        self.sample["ranked"] = [{"ip": slow_new_ip, "ms": 180.0, "successes": 3}]
+        self.recheck.return_value = (
+            [
+                {"ip": slow_new_ip, "ms": 180.0, "successes": 3},
+                {"ip": old_ip, "ms": 15.0, "successes": 3},
+            ],
+            "online",
+        )
+
+        await self.service.probe(["A"], manual=False)
+
+        rechecked_ips = [item["ip"] for item in self.recheck.await_args.args[1]]
+        self.assertEqual(rechecked_ips, [slow_new_ip, old_ip])
+        self.assertEqual(self.service.state["results"]["A"]["status"], "online")
+        self.assertEqual(
+            [item["ip"] for item in self.service.state["results"]["A"]["ranked"]],
+            [old_ip, slow_new_ip],
+        )
+
+    async def test_probe_log_uses_best_instead_of_main(self):
+        await self.service.probe(["A"], manual=False)
+        messages = [c.args[1] for c in probing.log.call_args_list if len(c.args) >= 2]
+        self.assertTrue(any("best=203.0.113.5" in msg for msg in messages))
+        self.assertFalse(any("main=" in msg for msg in messages))

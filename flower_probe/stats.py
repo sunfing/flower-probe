@@ -10,6 +10,13 @@ from .config import (
 from .health import best_ranked_item
 
 
+def _parse_iso_dt(value):
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=BEIJING_TZ)
+    return dt
+
+
 def hourly_status_code(status):
     if status == "online":
         return "g"
@@ -23,7 +30,7 @@ class Statistics:
         self, label, result, orig_previous, current, prev_result, *, ip_changed=False
     ):
         try:
-            now_dt = datetime.fromisoformat(result["time"])
+            now_dt = _parse_iso_dt(result["time"])
         except (ValueError, KeyError, TypeError):
             now_dt = datetime.now(timezone.utc)
         now_bj = now_dt.astimezone(BEIJING_TZ)
@@ -38,6 +45,7 @@ class Statistics:
                 "checks": 0,
                 "online": 0,
                 "degraded": 0,
+                "unstable": 0,
                 "offline": 0,
                 "latency_sum": 0.0,
                 "latency_count": 0,
@@ -50,12 +58,15 @@ class Statistics:
                 "degraded_sec": 0,
             },
         )
+        bucket.setdefault("unstable", 0)
         bucket["checks"] += 1
         status = result.get("status", "offline")
         if status == "online":
             bucket["online"] += 1
-        elif status in {"degraded", "unstable"}:
+        elif status == "degraded":
             bucket["degraded"] += 1
+        elif status == "unstable":
+            bucket["unstable"] = int(bucket.get("unstable", 0)) + 1
         else:
             bucket["offline"] += 1
 
@@ -70,9 +81,17 @@ class Statistics:
             bucket["min_ms"] = round(ms if cur_min is None else min(float(cur_min), ms), 2)
             bucket["max_ms"] = round(ms if cur_max is None else max(float(cur_max), ms), 2)
 
-        if orig_previous:
-            prev_st = orig_previous[0]
-            curr_st = current[0]
+        last_map = daily.get("_last")
+        if not isinstance(last_map, dict):
+            last_map = {}
+            daily["_last"] = last_map
+        last_scheduled = last_map.get(label) if isinstance(last_map.get(label), dict) else None
+
+        prev_st = last_scheduled.get("status") if last_scheduled else None
+        if not prev_st and isinstance(prev_result, dict):
+            prev_st = prev_result.get("status")
+        curr_st = current[0] if current else status
+        if prev_st:
             if prev_st in {"online", "degraded", "unstable"} and curr_st in {"offline", "error"}:
                 bucket["outage_count"] += 1
             elif prev_st == "online" and curr_st in {"degraded", "unstable"}:
@@ -81,20 +100,28 @@ class Statistics:
             bucket["ip_changes"] = int(bucket.get("ip_changes", 0)) + 1
 
         dt_sec = 0
-        if isinstance(prev_result, dict) and prev_result.get("time"):
+        prev_time_str = last_scheduled.get("time") if last_scheduled else None
+        if not prev_time_str and isinstance(prev_result, dict):
+            prev_time_str = prev_result.get("time")
+        if prev_time_str:
             try:
-                prev_dt = datetime.fromisoformat(prev_result["time"])
+                prev_dt = _parse_iso_dt(prev_time_str)
                 raw_dt = (now_dt - prev_dt).total_seconds()
                 cap_sec = max(self.interval, 3600)
                 if 0 < raw_dt <= cap_sec:
                     dt_sec = int(round(raw_dt))
-            except ValueError:
+            except (ValueError, TypeError):
                 dt_sec = 0
         if dt_sec > 0:
             if status in {"offline", "error"}:
                 bucket["downtime_sec"] += dt_sec
             elif status in {"degraded", "unstable"}:
                 bucket["degraded_sec"] += dt_sec
+
+        last_map[label] = {
+            "status": curr_st,
+            "time": result.get("time") or now_dt.isoformat(timespec="seconds"),
+        }
 
         self.prune_daily_stats(now_bj)
 
@@ -105,6 +132,8 @@ class Statistics:
         now_bj = ref_bj or datetime.now(BEIJING_TZ)
         cutoff = (now_bj.date() - timedelta(days=DAILY_STATS_RETENTION_DAYS)).strftime("%Y-%m-%d")
         for day_key in list(daily.keys()):
+            if day_key.startswith("_"):
+                continue
             if day_key < cutoff:
                 daily.pop(day_key, None)
 
@@ -117,8 +146,8 @@ class Statistics:
             if not ts_str:
                 continue
             try:
-                ts = int(datetime.fromisoformat(ts_str).timestamp())
-            except ValueError:
+                ts = int(_parse_iso_dt(ts_str).timestamp())
+            except (ValueError, TypeError):
                 continue
             if ts > latest:
                 latest = ts
@@ -126,7 +155,7 @@ class Statistics:
 
     def record_hourly_ring(self, label, result, *, allow_existing=True):
         try:
-            now_dt = datetime.fromisoformat(result["time"])
+            now_dt = _parse_iso_dt(result["time"])
         except (ValueError, KeyError, TypeError):
             now_dt = datetime.now(timezone.utc)
         now_bj = now_dt.astimezone(BEIJING_TZ)
@@ -147,7 +176,9 @@ class Statistics:
         if not isinstance(ring_all, dict):
             return
         now_bj = (ref_bj or datetime.now(BEIJING_TZ)).astimezone(BEIJING_TZ)
-        cutoff_key = (now_bj - timedelta(hours=HOURLY_RING_RETENTION_HOURS)).strftime("%Y-%m-%dT%H")
+        cutoff_key = (
+            now_bj - timedelta(hours=HOURLY_RING_RETENTION_HOURS - 1)
+        ).strftime("%Y-%m-%dT%H")
         for lbl in list(ring_all.keys()):
             ring = ring_all.get(lbl)
             if not isinstance(ring, dict):

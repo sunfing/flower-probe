@@ -32,6 +32,7 @@ def _aggregate_days(daily, targets, day_keys):
                     "checks": 0,
                     "online": 0,
                     "degraded": 0,
+                    "unstable": 0,
                     "offline": 0,
                     "latency_sum": 0.0,
                     "latency_count": 0,
@@ -47,6 +48,7 @@ def _aggregate_days(daily, targets, day_keys):
             acc["checks"] += checks
             acc["online"] += int(item.get("online", 0))
             acc["degraded"] += int(item.get("degraded", 0))
+            acc["unstable"] += int(item.get("unstable", 0))
             acc["offline"] += int(item.get("offline", 0))
             acc["latency_sum"] += float(item.get("latency_sum", 0.0))
             acc["latency_count"] += int(item.get("latency_count", 0))

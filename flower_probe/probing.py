@@ -27,6 +27,20 @@ class ProbeEvent:
 
 
 class ProbeService:
+    @staticmethod
+    def _probe_signature(target):
+        if not isinstance(target, dict):
+            return None
+        return (target.get("cidr"), target.get("port"), bool(target.get("enabled", True)))
+
+    def _target_probe_changed(self, label, target):
+        current = self.state.get("targets", {}).get(label)
+        return current is None or self._probe_signature(current) != self._probe_signature(target)
+
+    def is_probe_busy(self):
+        task = getattr(self, "probe_task", None)
+        return bool(getattr(self, "_probe_starting", False) or (task and not task.done()))
+
     async def probe(
         self,
         labels,
@@ -41,24 +55,30 @@ class ProbeService:
         total = len(labels)
         kind_label = "manual" if manual else ("fast" if mode == "fast" else "scheduled full")
         log("INFO", f"Starting {kind_label} probe for {total} target(s): {', '.join(labels)}")
-        targets = copy.deepcopy(self.state["targets"])
         events = []
         completed = []
         rates = (self.ema_alpha, self.ema_up_alpha)
         for idx, label in enumerate(labels, 1):
-            if label not in targets:
+            live_target = self.state.get("targets", {}).get(label)
+            if live_target is None:
                 continue
-            target = targets[label]
+            target = copy.deepcopy(live_target)
             previous = self.state["notified"].get(label)
             prior = self.state["results"].get(label)
             result = await self._probe_target(label, target, previous, prior, manual, mode, rates)
             if result is None:
                 continue
 
+            if self._target_probe_changed(label, target):
+                log("INFO", f"Target {label} changed before recording, skipping result")
+                continue
             event = self._record_result(label, target, result, previous, prior, manual)
             if event:
                 events.append(event)
-            save_state(self.state)
+            try:
+                save_state(self.state)
+            except OSError as exc:
+                log("ERROR", f"Save state failed after probing {label}: {type(exc).__name__}: {exc}")
             if manual and progress_msg_id and idx < total:
                 completed.append((label, result["status"]))
                 await self.bot.show_probe_progress(
@@ -86,7 +106,10 @@ class ProbeService:
             for event in current_events:
                 if self.state["results"].get(event.label) == event.result:
                     self.state["notified"][event.label] = event.current
-            save_state(self.state)
+            try:
+                save_state(self.state)
+            except OSError as exc:
+                log("ERROR", f"Save state failed after notification delivery: {type(exc).__name__}: {exc}")
         log("INFO", f"Probe ({kind_label}) round completed in {elapsed:.1f}s")
 
     async def _probe_target(self, label, target, previous, prev_result, manual, mode, rates):
@@ -119,7 +142,7 @@ class ProbeService:
                 "cidr": target["cidr"], "port": target["port"],
                 "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
-        if self.state["targets"].get(label) != target:
+        if self._target_probe_changed(label, target):
             log("INFO", f"Target {label} changed during probe, skipping result")
             return None
 
@@ -145,17 +168,19 @@ class ProbeService:
                 is_degraded, reason = await self._confirm_members(
                     label, target, result, previous, baseline_ms, was_degraded, is_degraded, reason
                 )
-            if self.state["targets"].get(label) != target:
+            if self._target_probe_changed(label, target):
                 log("INFO", f"Target {label} changed during recheck, skipping result")
                 return None
 
+        recheck_error = result.pop("_recheck_error", False)
         if result["status"] == "online":
             # Reacquire after await: a concurrent edit can replace the entire state.
             baselines = self.state.setdefault("baselines", {})
             alpha, up_alpha = rates
+            live_history = self.state["targets"][label].get("history", [])
             history = sorted(
                 {int(ipaddress.IPv4Address(item["ip"])) % 256 for item in result["ranked"]}
-                | set(target["history"])
+                | set(live_history)
             )
             self.state["targets"][label]["history"] = history
             top = result["ranked"][0]
@@ -164,16 +189,16 @@ class ProbeService:
                 result["degraded_reason"] = reason
                 if baseline_ms is not None:
                     result["baseline_ms"] = baseline_ms
-                log("WARN", f"Probe {label}: degraded ({reason}) main={top['ip']} {top['ms']:.2f}ms")
+                log("WARN", f"Probe {label}: degraded ({reason}) best={top['ip']} {top['ms']:.2f}ms")
             else:
-                if not manual or baseline_ms is None:
+                if not recheck_error and (not manual or baseline_ms is None):
                     baselines[label] = update_baseline_ema(
                         baseline_ms, top["ms"], alpha=alpha, up_alpha=up_alpha
                     )
                 log(
                     "INFO",
                     f"Probe {label}: online ({len(result['ranked'])} IPs) "
-                    f"main={top['ip']} {top['ms']:.2f}ms (baseline={baselines.get(label)})",
+                    f"best={top['ip']} {top['ms']:.2f}ms (baseline={baselines.get(label)})",
                 )
         else:
             log("INFO", f"Probe {label}: {result['status']}")
@@ -190,14 +215,39 @@ class ProbeService:
         else:
             log("INFO", f"Probe {label}: suspected degradation ({reason}); rechecking in {RECHECK_DELAY_SECONDS}s")
         await asyncio.sleep(RECHECK_DELAY_SECONDS)
-        if self.state["targets"].get(label) != target:
+        if self._target_probe_changed(label, target):
             log("INFO", f"Target {label} changed during recheck, skipping result")
             return False, ""
+        recheck_candidates = list(result["ranked"])
+        if not need_recovery_recheck and previous and previous[0] == "online":
+            curr_ips = {item["ip"] for item in recheck_candidates if item.get("ip")}
+            removed_ips = [ip for ip in notified_ips(previous) if ip not in curr_ips]
+            if removed_ips:
+                recheck_candidates.extend({"ip": ip} for ip in removed_ips)
         try:
-            re_ranked, re_status = await recheck_online_ips(target, result["ranked"], self.source)
+            re_ranked, re_status = await recheck_online_ips(target, recheck_candidates, self.source)
         except OSError as exc:
+            result["_recheck_error"] = True
+            if need_recovery_recheck:
+                prev_status = previous[0] if previous else "offline"
+                result["status"] = prev_status
+                result["ranked"] = []
+                if prev_status == "error":
+                    result["error"] = exc.strerror or f"errno {exc.errno}"
+                log(
+                    "WARN",
+                    f"Probe {label} recovery recheck OSError ({exc}), reverting to {prev_status}",
+                )
+                return False, ""
+            if previous and previous[0] == "online":
+                log(
+                    "WARN",
+                    f"Probe {label} degradation recheck OSError ({exc}), suppressing unconfirmed degradation",
+                )
+                return False, ""
             log("WARN", f"Probe {label} recheck OSError ({exc}), keeping initial sample")
         else:
+            re_ranked = sorted(re_ranked, key=lambda e: (e["ms"], ip_sort_key(e["ip"])))
             result["ranked"] = re_ranked
             result["status"] = re_status
             result["time"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -246,7 +296,7 @@ class ProbeService:
                 f"rechecking {len(delta_ips)} IP(s) in {RECHECK_DELAY_SECONDS}s",
             )
             await asyncio.sleep(RECHECK_DELAY_SECONDS)
-            if self.state["targets"].get(label) != target:
+            if self._target_probe_changed(label, target):
                 log("INFO", f"Target {label} changed during member recheck, skipping result")
                 return False, ""
             try:
@@ -366,7 +416,7 @@ class ProbeService:
         return False
 
     def start_probe_background(self, label=None, *, mode="full", labels=None):
-        if self.probe_task and not self.probe_task.done():
+        if self.is_probe_busy():
             return False
         if labels is not None:
             target_labels = list(labels)

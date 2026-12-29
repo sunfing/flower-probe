@@ -36,11 +36,18 @@ def load_json(path):
 
 def save_state(state):
     temp = STATE.with_suffix(".tmp")
-    with temp.open("w", encoding="utf-8") as file:
-        json.dump(state, file, ensure_ascii=False, indent=2)
-        file.flush()
-        os.fsync(file.fileno())
-    temp.replace(STATE)
+    try:
+        with temp.open("w", encoding="utf-8") as file:
+            json.dump(state, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        temp.replace(STATE)
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def validate_label(label):
@@ -75,9 +82,11 @@ def parse_target(label, cidr, port, name=""):
     label = validate_label(label)
     name = validate_name(name)
     try:
+        if isinstance(port, bool):
+            raise ValueError
         network = ipaddress.IPv4Network(cidr)
         port = int(port)
-    except ValueError:
+    except (ValueError, TypeError):
         raise ValueError("请输入有效的 IPv4 网段和 TCP 端口。") from None
     if network.prefixlen != 24 or not 1 <= port <= 65535:
         raise ValueError("网段须为 /24，端口须在 1–65535 之间。")
@@ -187,13 +196,13 @@ class StateStore:
         self.state.setdefault("stats_since", "")
         self.state.setdefault("last_weekly_report", "")
         settings = self.state.setdefault("settings", {})
-        if not isinstance(settings.get("interval_seconds"), int) or settings["interval_seconds"] < 60:
+        if type(settings.get("interval_seconds")) is not int or settings["interval_seconds"] < 60:
             settings["interval_seconds"] = self.default_interval
         fast_val = settings.get("fast_interval_seconds")
-        if not isinstance(fast_val, int) or (fast_val != 0 and fast_val < 60):
+        if type(fast_val) is not int or (fast_val != 0 and fast_val < 60):
             settings["fast_interval_seconds"] = self.default_fast_interval
         disc_val = settings.get("discover_interval_seconds")
-        if not isinstance(disc_val, int) or disc_val < 300:
+        if type(disc_val) is not int or disc_val < 300:
             settings["discover_interval_seconds"] = self.default_discover_interval
         if settings.get("latency_profile") not in LATENCY_PRESETS:
             settings["latency_profile"] = self.default_latency_profile
@@ -232,6 +241,8 @@ class StateStore:
                 if "name" not in target and label in defaults and defaults[label].get("name"):
                     target["name"] = defaults[label]["name"]
 
+    MAX_FAST_HISTORY_IPS = 16
+
     def known_ips_for_target(self, label, target):
         ips = []
         seen = set()
@@ -246,11 +257,19 @@ class StateStore:
                 if ip and ip not in seen:
                     seen.add(ip)
                     ips.append(ip)
+        if ips:
+            return ips
         try:
             network = ipaddress.IPv4Network(target["cidr"])
-        except ValueError:
+        except (ValueError, KeyError, TypeError):
             return ips
-        for host in sorted(target.get("history", [])):
+        valid_hosts = []
+        seen_hosts = set()
+        for host in target.get("history", []):
+            if type(host) is int and 0 <= host <= 255 and host not in seen_hosts:
+                seen_hosts.add(host)
+                valid_hosts.append(host)
+        for host in valid_hosts[-self.MAX_FAST_HISTORY_IPS:]:
             ip = str(network.network_address + host)
             if ip not in seen:
                 seen.add(ip)
@@ -294,6 +313,10 @@ class StateStore:
             )
         else:
             if interval_seconds is not None:
+                if isinstance(interval_seconds, bool):
+                    raise ValueError(
+                        f"全段扫描间隔须在 {MIN_INTERVAL_MINUTES}–{MAX_INTERVAL_MINUTES} 分钟之间。"
+                    )
                 interval_seconds = int(interval_seconds)
                 if not MIN_INTERVAL_MINUTES * 60 <= interval_seconds <= MAX_INTERVAL_MINUTES * 60:
                     raise ValueError(
@@ -303,6 +326,8 @@ class StateStore:
                     settings["interval_seconds"] = interval_seconds
                     schedule_changed = True
             if fast_interval_seconds is not None:
+                if isinstance(fast_interval_seconds, bool):
+                    raise ValueError("快检间隔须为 0（关闭）或 1–60 分钟。")
                 fast_interval_seconds = int(fast_interval_seconds)
                 if fast_interval_seconds != 0 and not 60 <= fast_interval_seconds <= 3600:
                     raise ValueError("快检间隔须为 0（关闭）或 1–60 分钟。")
@@ -310,6 +335,8 @@ class StateStore:
                     settings["fast_interval_seconds"] = fast_interval_seconds
                     schedule_changed = True
             if discover_interval_seconds is not None:
+                if isinstance(discover_interval_seconds, bool):
+                    raise ValueError("域名发现间隔须在 5–1440 分钟之间。")
                 discover_interval_seconds = int(discover_interval_seconds)
                 if not 300 <= discover_interval_seconds <= 86400:
                     raise ValueError("域名发现间隔须在 5–1440 分钟之间。")
@@ -349,7 +376,7 @@ class StateStore:
 
     def move_target_order(self, label, direction):
         targets = self.state.get("targets", {})
-        if label not in targets or direction not in (-1, 1):
+        if label not in targets or type(direction) is not int or direction not in (-1, 1):
             return False
         enabled_flag = bool(targets[label].get("enabled", True))
         group_labels = [
@@ -377,12 +404,14 @@ class StateStore:
         if not target:
             return None
         try:
+            if isinstance(host_num, bool):
+                return None
             host = int(host_num)
             if not 0 <= host <= 255:
                 return None
             network = ipaddress.IPv4Network(target["cidr"])
             ip = str(network.network_address + host)
-        except ValueError:
+        except (ValueError, TypeError):
             return None
         proposed = copy.deepcopy(self.state)
         proposed.setdefault("pinned_ips", {})[label] = ip

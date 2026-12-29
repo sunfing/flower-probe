@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 
 from ..config import BEIJING_TZ, log
 from .formatting import (
-    build_notification_banner, describe_change_reason, esc, estimate_probe_seconds,
-    format_duration, format_elapsed_cn, format_eta, report_lines,
+    build_notification_banner, cidr_fingerprint, describe_change_reason, esc,
+    estimate_probe_seconds, format_duration, format_elapsed_cn, format_eta, report_lines,
 )
 
 
@@ -45,7 +45,7 @@ class ProbePresentation:
 
     async def show_empty_probe(self, reply_chat_id, progress_msg_id, elapsed, stale):
         target_chat = self.core.telegram.admin if reply_chat_id is None else reply_chat_id
-        reason = "无有效结果" if stale else "期间目标配置已变更"
+        reason = "期间目标配置已变更" if stale else "无有效结果"
         try:
             await self.core.telegram.edit(
                 target_chat,
@@ -152,7 +152,11 @@ class ProbePresentation:
                         if len(current_events) == 1
                         else f"📌 {label} 改钉最优 {best_ip}"
                     )
-                    pin_rows.append([{"text": btn_text, "callback_data": f"pin_alert:{label}:{best_host}"}])
+                    cidr_fp = cidr_fingerprint(result.get("cidr", ""))
+                    pin_rows.append([{
+                        "text": btn_text,
+                        "callback_data": f"pin_alert:{label}:{best_host}:{cidr_fp}",
+                    }])
             if pin_rows:
                 alert_buttons = pin_rows
         return manual_buttons if manual else alert_buttons
@@ -194,7 +198,7 @@ class ProbePresentation:
 
     async def start_probe_manual(self, label=None, *, chat_id=None, reply_to=None):
         target_chat = self.core.telegram.admin if chat_id is None else chat_id
-        if self.core.probe_task and not self.core.probe_task.done():
+        if self.core.is_probe_busy():
             await self.core.telegram.send("⏳ 上一轮仍在探测中，请稍候。", chat_id=target_chat, reply_to=reply_to)
             return
         labels = [label] if label else [
@@ -204,22 +208,26 @@ class ProbePresentation:
         if not labels:
             await self.core.telegram.send("ℹ️ 当前没有启用的入口。", chat_id=target_chat, reply_to=reply_to)
             return
-        eta = format_eta(estimate_probe_seconds(len(labels)))
-        scope_text = f"入口 <b>{esc(label)}</b>" if label else f" {len(labels)} 个入口"
-        progress_msg = await self.core.telegram.send(
-            f"🚀 已开始探测{scope_text}（预计{eta}），完成后将在此更新结果。",
-            chat_id=target_chat,
-            reply_to=reply_to,
-        )
-        msg_id = progress_msg.get("message_id") if isinstance(progress_msg, dict) else None
-        self.core.probe_task = asyncio.create_task(
-            self.core.probe(
-                labels,
-                manual=True,
-                mode="full",
-                reply_chat_id=target_chat,
+        self.core._probe_starting = True
+        try:
+            eta = format_eta(estimate_probe_seconds(len(labels)))
+            scope_text = f"入口 <b>{esc(label)}</b>" if label else f" {len(labels)} 个入口"
+            progress_msg = await self.core.telegram.send(
+                f"🚀 已开始探测{scope_text}（预计{eta}），完成后将在此更新结果。",
+                chat_id=target_chat,
                 reply_to=reply_to,
-                progress_msg_id=msg_id,
             )
-        )
-        self.core.probe_task.add_done_callback(self.core.task_finished)
+            msg_id = progress_msg.get("message_id") if isinstance(progress_msg, dict) else None
+            self.core.probe_task = asyncio.create_task(
+                self.core.probe(
+                    labels,
+                    manual=True,
+                    mode="full",
+                    reply_chat_id=target_chat,
+                    reply_to=reply_to,
+                    progress_msg_id=msg_id,
+                )
+            )
+            self.core.probe_task.add_done_callback(self.core.task_finished)
+        finally:
+            self.core._probe_starting = False

@@ -5,20 +5,24 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 BEIJING_TZ = timezone(timedelta(hours=8))
 STATE = Path("/data/state.json")
 DEFAULT_TARGETS = Path(__file__).resolve().parent.parent / "targets.json"
 CHECK_TIMEOUT = 2.5
-CONCURRENCY = max(8, min(128, int(os.environ.get("PROBE_CONCURRENCY", "64"))))
+DEFAULT_CONCURRENCY = 64
 MAX_TARGETS = 48
 MAX_DOMAINS = 64
+MAX_KNOWN_USERS = 500
 INPUT_TIMEOUT_SECONDS = 300
 DEFAULT_INTERVAL_SECONDS = 1800
 DEFAULT_FAST_INTERVAL_SECONDS = 300
 DEFAULT_DISCOVER_INTERVAL_SECONDS = 3600
 MIN_INTERVAL_MINUTES = 5
 MAX_INTERVAL_MINUTES = 1440
+MAX_INTERVAL_SECONDS = MAX_INTERVAL_MINUTES * 60
+MAX_FAST_INTERVAL_SECONDS = 3600
+MAX_DISCOVER_INTERVAL_SECONDS = MAX_INTERVAL_MINUTES * 60
 INTERVAL_PRESETS = (900, 1800, 3600, 7200)
 FAST_INTERVAL_PRESETS = (0, 180, 300, 600)
 DISCOVER_INTERVAL_PRESETS = (1800, 3600, 7200, 21600)
@@ -122,6 +126,23 @@ def log(level, message):
     print(f"[{now}] [{level}] {message}", flush=True)
 
 
+def parse_concurrency(raw=None):
+    if raw is None:
+        raw = os.environ.get("PROBE_CONCURRENCY", "")
+    text = str(raw).strip()
+    if not text:
+        return DEFAULT_CONCURRENCY
+    try:
+        value = int(text)
+    except ValueError:
+        log("WARN", f"Invalid PROBE_CONCURRENCY={raw!r}, falling back to {DEFAULT_CONCURRENCY}")
+        return DEFAULT_CONCURRENCY
+    return max(8, min(128, value))
+
+
+CONCURRENCY = parse_concurrency()
+
+
 
 def parse_candidate_ports(raw: str | list[int] | tuple[int, ...]) -> list[int]:
     if isinstance(raw, str):
@@ -159,6 +180,10 @@ def parse_listen_address(raw):
             raise ValueError("WIDGET_API_LISTEN must be host:port or [ipv6]:port")
         host = host_part.strip() or "::1"
     elif ":" in text:
+        if text.count(":") > 1:
+            raise ValueError(
+                "WIDGET_API_LISTEN IPv6 address must be enclosed in brackets, e.g. [::1]:18080"
+            )
         host_part, port_part = text.rsplit(":", 1)
         host = host_part.strip() or "127.0.0.1"
     else:
@@ -180,6 +205,13 @@ class Configuration:
             self.default_interval = int(env_interval)
             if self.default_interval < 60:
                 raise ValueError("PROBE_INTERVAL_SECONDS must be at least 60")
+            if self.default_interval > MAX_INTERVAL_SECONDS:
+                log(
+                    "WARN",
+                    f"PROBE_INTERVAL_SECONDS={self.default_interval} exceeds max "
+                    f"{MAX_INTERVAL_SECONDS}, clamping",
+                )
+                self.default_interval = MAX_INTERVAL_SECONDS
         else:
             self.default_interval = DEFAULT_INTERVAL_SECONDS
         env_fast = os.environ.get("PROBE_FAST_INTERVAL_SECONDS", "").strip()
@@ -187,6 +219,13 @@ class Configuration:
             self.default_fast_interval = int(env_fast)
             if self.default_fast_interval != 0 and self.default_fast_interval < 60:
                 raise ValueError("PROBE_FAST_INTERVAL_SECONDS must be 0 or at least 60")
+            if self.default_fast_interval > MAX_FAST_INTERVAL_SECONDS:
+                log(
+                    "WARN",
+                    f"PROBE_FAST_INTERVAL_SECONDS={self.default_fast_interval} exceeds max "
+                    f"{MAX_FAST_INTERVAL_SECONDS}, clamping",
+                )
+                self.default_fast_interval = MAX_FAST_INTERVAL_SECONDS
         else:
             self.default_fast_interval = DEFAULT_FAST_INTERVAL_SECONDS
         env_discover = os.environ.get("PROBE_DISCOVER_INTERVAL_SECONDS", "").strip()
@@ -194,12 +233,26 @@ class Configuration:
             self.default_discover_interval = int(env_discover)
             if self.default_discover_interval < 300:
                 raise ValueError("PROBE_DISCOVER_INTERVAL_SECONDS must be at least 300")
+            if self.default_discover_interval > MAX_DISCOVER_INTERVAL_SECONDS:
+                log(
+                    "WARN",
+                    f"PROBE_DISCOVER_INTERVAL_SECONDS={self.default_discover_interval} exceeds max "
+                    f"{MAX_DISCOVER_INTERVAL_SECONDS}, clamping",
+                )
+                self.default_discover_interval = MAX_DISCOVER_INTERVAL_SECONDS
         else:
             self.default_discover_interval = DEFAULT_DISCOVER_INTERVAL_SECONDS
         env_profile = os.environ.get("PROBE_LATENCY_PROFILE", "").strip().lower()
-        self.default_latency_profile = (
-            env_profile if env_profile in LATENCY_PRESETS else DEFAULT_LATENCY_PROFILE
-        )
+        if not env_profile:
+            self.default_latency_profile = DEFAULT_LATENCY_PROFILE
+        elif env_profile in LATENCY_PRESETS:
+            self.default_latency_profile = env_profile
+        else:
+            log(
+                "WARN",
+                f"Invalid PROBE_LATENCY_PROFILE={env_profile!r}, falling back to {DEFAULT_LATENCY_PROFILE!r}",
+            )
+            self.default_latency_profile = DEFAULT_LATENCY_PROFILE
         env_loss = os.environ.get("PROBE_LOSS_ALERT", "").strip().lower()
         if env_loss in {"0", "false", "no", "off"}:
             self.default_loss_alert = False
@@ -215,9 +268,16 @@ class Configuration:
         else:
             self.default_weekly_report = DEFAULT_WEEKLY_REPORT
         env_ip_mode = os.environ.get("PROBE_IP_CHANGE_MODE", "").strip().lower()
-        self.default_ip_change_mode = (
-            env_ip_mode if env_ip_mode in IP_CHANGE_MODES else DEFAULT_IP_CHANGE_MODE
-        )
+        if not env_ip_mode:
+            self.default_ip_change_mode = DEFAULT_IP_CHANGE_MODE
+        elif env_ip_mode in IP_CHANGE_MODES:
+            self.default_ip_change_mode = env_ip_mode
+        else:
+            log(
+                "WARN",
+                f"Invalid PROBE_IP_CHANGE_MODE={env_ip_mode!r}, falling back to {DEFAULT_IP_CHANGE_MODE!r}",
+            )
+            self.default_ip_change_mode = DEFAULT_IP_CHANGE_MODE
         self.widget_push_url = os.environ.get("WIDGET_PUSH_URL", "").strip()
         if self.widget_push_url and not self.widget_push_url.startswith(("http://", "https://")):
             raise ValueError("WIDGET_PUSH_URL must start with http:// or https://")

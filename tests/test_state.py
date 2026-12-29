@@ -73,6 +73,7 @@ class StateTests(ServiceCase):
     async def test_restore_uses_latest_candidates(self):
         service = Service()
         service.update_candidate_ports([8080, 443, 8080])
+        service.state["ignored_cidrs"].append("203.0.113.0/24")
         with patch("flower_probe.discovery.detect_port", return_value=(8080, True)) as detect:
             await service.restore_target("203.0.113.0/24")
         self.assertEqual(detect.await_args.args[2], [8080, 443])
@@ -138,3 +139,65 @@ class StateTests(ServiceCase):
         service.telegram.send_or_edit.assert_awaited_once()
         service.change_target("A", "delete")
         self.assertNotIn("A", Service().state["hourly_ring"])
+
+    def test_save_state_cleans_up_tmp_on_replace_or_write_failure(self):
+        service = Service()
+        tmp = self.path.with_suffix(".tmp")
+        with patch.object(Path, "replace", side_effect=OSError("disk full")), \
+                self.assertRaises(OSError):
+            service.save()
+        self.assertFalse(tmp.exists())
+
+        service.state["bad"] = object()
+        with self.assertRaises(TypeError):
+            service.save()
+        self.assertFalse(tmp.exists())
+
+    def test_bool_values_rejected_in_settings_and_defaults(self):
+        self.path.write_text(
+            json.dumps({
+                "targets": {
+                    "A": {"cidr": "203.0.113.0/24", "port": 443, "history": [], "enabled": True},
+                    "B": {"cidr": "203.0.114.0/24", "port": 443, "history": [], "enabled": True},
+                },
+                "settings": {
+                    "interval_seconds": True,
+                    "fast_interval_seconds": False,
+                    "discover_interval_seconds": True,
+                },
+            }),
+            encoding="utf-8",
+        )
+        service = Service()
+        self.assertEqual(service.interval, 1800)
+        self.assertEqual(service.fast_interval, 300)
+        self.assertEqual(service.discover_interval, 3600)
+        with self.assertRaises(ValueError):
+            service.update_settings(interval_seconds=True)
+        with self.assertRaises(ValueError):
+            service.update_settings(fast_interval_seconds=False)
+        with self.assertRaises(ValueError):
+            service.update_settings(discover_interval_seconds=True)
+        self.assertFalse(service.move_target_order("A", True))
+        self.assertIsNone(service.set_pinned_ip("A", True))
+
+    def test_known_ips_prioritizes_active_and_caps_history_fallback(self):
+        service = Service()
+        target = {"cidr": "203.0.113.0/24", "port": 443, "history": list(range(1, 31))}
+        service.state["targets"]["A"] = target
+        service.state["pinned_ips"]["A"] = "203.0.113.99"
+        service.state["results"]["A"] = {
+            "status": "online",
+            "ranked": [{"ip": "203.0.113.100", "ms": 12.0}, {"ip": "203.0.113.99", "ms": 15.0}],
+        }
+        self.assertEqual(
+            service.known_ips_for_target("A", target),
+            ["203.0.113.99", "203.0.113.100"],
+        )
+
+        service.state["pinned_ips"].pop("A")
+        service.state["results"]["A"] = {"status": "offline", "ranked": []}
+        fallback = service.known_ips_for_target("A", target)
+        self.assertEqual(len(fallback), service.MAX_FAST_HISTORY_IPS)
+        self.assertEqual(fallback[0], "203.0.113.15")
+        self.assertEqual(fallback[-1], "203.0.113.30")

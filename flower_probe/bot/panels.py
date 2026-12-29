@@ -11,9 +11,9 @@ from ..config import (
 from ..health import best_ranked_item, ip_sort_key
 from ..state import status_sort_key
 from .formatting import (
-    ADMIN_COMMANDS, GROUP_ADMIN_COMMANDS, READ_COMMANDS, code, esc, format_interval,
-    format_interval_short, format_ports_html, format_uptime, report_lines, target_title_html,
-    target_title_plain,
+    ADMIN_COMMANDS, GROUP_ADMIN_COMMANDS, READ_COMMANDS, cidr_fingerprint, code,
+    domain_fingerprint, esc, format_interval, format_interval_short, format_ports_html,
+    format_uptime, report_lines, target_title_html, target_title_plain,
 )
 
 
@@ -221,7 +221,7 @@ class Panels:
             f"├ 🟡 波动告警：{preset['label']} ({preset['desc']}) · {loss_text}\n"
             f"├ 🧩 IP 变动：{ip_mode_text} · 周报：{weekly_text}\n"
             f"{widget_line}"
-            f"└ 📌 当前规模：{enabled_count}/{len(targets)} 入口 · {domains_count} 域名 · "
+            f"└ 📦 当前规模：{enabled_count}/{len(targets)} 入口 · {domains_count} 域名 · "
             f"{users_count} 用户 / {groups_count} 群组",
         ]
         buttons = [
@@ -317,12 +317,14 @@ class Panels:
                     "callback_data": "toggle_loss",
                 },
                 {
-                    "text": f"🧩 IP变动：{IP_CHANGE_MODE_LABELS[self.core.ip_change_mode]}",
-                    "callback_data": "toggle_ip_mode",
-                },
-                {
                     "text": f"📈 周报：{'开' if self.core.weekly_report else '关'}",
                     "callback_data": "toggle_weekly",
+                },
+            ],
+            [
+                {
+                    "text": f"🧩 IP变动：{IP_CHANGE_MODE_LABELS[self.core.ip_change_mode]}",
+                    "callback_data": "toggle_ip_mode",
                 },
             ],
             [
@@ -339,37 +341,108 @@ class Panels:
             reply_to=reply_to,
         )
 
-    async def show_reorder_targets(self, *, chat_id=None, edit_msg_id=None, reply_to=None, notice=""):
+    async def show_reorder_targets(self, *, page=0, chat_id=None, edit_msg_id=None, reply_to=None, notice=""):
         ordered = self.core.ordered_target_items()
+        if not ordered:
+            lines = [
+                "↕️ <b>调整入口排序</b>",
+                "ℹ️ 当前暂无入口配置，请先新增入口或通过域名发现添加。",
+            ]
+            if notice:
+                lines.append(notice)
+            buttons = [[
+                {"text": "⬅️ 返回列表", "callback_data": "targets"},
+                {"text": "❌ 关闭", "callback_data": "close"},
+            ]]
+            await self.core.telegram.send_or_edit(
+                "\n\n".join(lines),
+                buttons,
+                chat_id=chat_id,
+                edit_msg_id=edit_msg_id,
+                reply_to=reply_to,
+            )
+            return
+
+        page_size = 15
+        total = len(ordered)
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        page = max(0, min(int(page), total_pages - 1))
+        start = page * page_size
+        page_items = ordered[start:start + page_size]
+
         enabled_labels = [lbl for lbl, tgt in ordered if tgt.get("enabled", True)]
         paused_labels = [lbl for lbl, tgt in ordered if not tgt.get("enabled", True)]
+        results = self.core.state.get("results", {})
+        name_counts = {}
+        for _, tgt in ordered:
+            n = (tgt.get("name") or "").strip()
+            if n:
+                name_counts[n] = name_counts.get(n, 0) + 1
+
+        title_line = (
+            f"↕️ <b>调整入口排序</b>（第 {page + 1}/{total_pages} 页，共 {total} 个）"
+            if total_pages > 1
+            else "↕️ <b>调整入口排序</b>"
+        )
         lines = [
-            "↕️ <b>调整入口排序</b>",
+            title_line,
             "<i>同状态组内将严格按此顺序展示（同步入口管理、/status、探测结果与桌面小组件）</i>",
         ]
+        if total == 1:
+            lines.append("<i>当前仅 1 个入口，无需调整顺序。</i>")
         if notice:
             lines.append(notice)
+
         buttons = []
-        for idx, (label, target) in enumerate(ordered, 1):
+        for idx, (label, target) in enumerate(page_items, start + 1):
             enabled = bool(target.get("enabled", True))
             group = enabled_labels if enabled else paused_labels
             pos = group.index(label)
-            icon = "🟢" if enabled else "⏸"
-            short_title = (target.get("name") or "").strip() or label
+            if not enabled:
+                icon = "⏸"
+            elif label not in results:
+                icon = "⚪"
+            else:
+                st = results[label].get("status")
+                if st == "online":
+                    icon = "🟢"
+                elif st == "degraded":
+                    icon = "🟡"
+                elif st == "unstable":
+                    icon = "🟠"
+                else:
+                    icon = "🔴"
+            raw_name = (target.get("name") or "").strip()
+            if not raw_name:
+                short_title = label
+            elif raw_name == "待命名" or name_counts.get(raw_name, 0) > 1:
+                short_title = f"{raw_name} ({label})"
+            else:
+                short_title = raw_name
             row = [
                 {"text": f"{idx}. {icon} {short_title}", "callback_data": "noop"},
                 (
-                    {"text": "⬆️", "callback_data": f"move_up:{label}"}
+                    {"text": "⬆️", "callback_data": f"move_up:{label}:{page}"}
                     if pos > 0
                     else {"text": "·", "callback_data": "noop"}
                 ),
                 (
-                    {"text": "⬇️", "callback_data": f"move_down:{label}"}
+                    {"text": "⬇️", "callback_data": f"move_down:{label}:{page}"}
                     if pos < len(group) - 1
                     else {"text": "·", "callback_data": "noop"}
                 ),
             ]
             buttons.append(row)
+        if total_pages > 1:
+            buttons.append([
+                {"text": "⬅️ 上一页", "callback_data": f"reorder:{page - 1}"}
+                if page > 0
+                else {"text": "·", "callback_data": "noop"},
+                {"text": f"{page + 1}/{total_pages}", "callback_data": "noop"},
+                {"text": "下一页 ➡️", "callback_data": f"reorder:{page + 1}"}
+                if page < total_pages - 1
+                else {"text": "·", "callback_data": "noop"},
+            ])
         buttons.append([
             {"text": "✅ 完成并返回", "callback_data": "targets"},
             {"text": "❌ 关闭", "callback_data": "close"},
@@ -434,23 +507,15 @@ class Panels:
         best = best_ranked_item(ranked)
         best_ip = best["ip"] if best else None
         online_map = {item["ip"]: item for item in ranked}
-        candidate_ips = []
-        seen = set()
-        for ip in sorted(online_map, key=ip_sort_key):
-            seen.add(ip)
-            candidate_ips.append(ip)
-        try:
-            network = ipaddress.IPv4Network(target["cidr"])
-            for host in sorted(target.get("history", [])):
-                ip = str(network.network_address + host)
-                if ip not in seen:
-                    seen.add(ip)
-                    candidate_ips.append(ip)
-        except ValueError:
-            pass
-        if pinned and pinned not in seen:
-            candidate_ips.insert(0, pinned)
-        candidate_ips.sort(key=ip_sort_key)
+        online_ips = sorted(online_map, key=ip_sort_key)
+        if pinned and pinned not in online_map:
+            candidate_ips = online_ips[:23] + [pinned]
+            shown_online = len(online_ips[:23])
+        else:
+            candidate_ips = online_ips[:24]
+            if pinned and pinned in online_map and pinned not in candidate_ips:
+                candidate_ips = online_ips[:23] + [pinned]
+            shown_online = len(candidate_ips)
 
         title = target_title_html(label, target)
         lines = [
@@ -458,16 +523,28 @@ class Panels:
             f"当前在用：{code(pinned) if pinned else '<i>未设置</i>'}",
             "<i>设置后，该 IP 失联将始终触发强提醒，并在告警卡提供一键改钉最优 IP。</i>",
         ]
+        if len(online_ips) > shown_online:
+            lines.append(f"<i>仅展示前 {shown_online} 个在线 IP（共 {len(online_ips)} 个）</i>")
         if notice:
             lines.extend(["", notice])
+        cidr_fp = cidr_fingerprint(target.get("cidr", ""))
         buttons = []
         row = []
-        for ip in candidate_ips[:24]:
+        for ip in candidate_ips:
             host = int(ipaddress.IPv4Address(ip)) % 256
             info = online_map.get(ip)
-            prefix = "✅ " if ip == pinned else ("⚡ " if ip == best_ip else "")
-            suffix = f" ({info['ms']:.0f}ms)" if info else " (离线)"
-            row.append({"text": f"{prefix}.{host}{suffix}", "callback_data": f"pin:{label}:{host}"})
+            is_pinned = ip == pinned
+            is_best = ip == best_ip
+            if is_pinned and is_best:
+                prefix = "📌⚡ "
+            elif is_pinned:
+                prefix = "📌 "
+            elif is_best:
+                prefix = "⚡ "
+            else:
+                prefix = ""
+            suffix = f" ({info['ms']:.1f}ms)" if info else " (离线)"
+            row.append({"text": f"{prefix}.{host}{suffix}", "callback_data": f"pin:{label}:{host}:{cidr_fp}"})
             if len(row) == 2:
                 buttons.append(row)
                 row = []
@@ -476,7 +553,7 @@ class Panels:
         if not candidate_ips:
             lines.append("\n<i>暂无可选 IP，请先执行一次探测。</i>")
         if pinned:
-            buttons.append([{"text": "🗑 取消钉选", "callback_data": f"unpin:{label}"}])
+            buttons.append([{"text": "🔓 取消钉选", "callback_data": f"unpin:{label}"}])
         buttons.append([
             {"text": "⬅️ 返回入口", "callback_data": f"view:{label}"},
             {"text": "❌ 关闭", "callback_data": "close"},
@@ -566,17 +643,23 @@ class Panels:
         if not domains:
             await self.core.telegram.send_or_edit(
                 "ℹ️ 当前没有可删除的域名。",
-                buttons=[[{"text": "⬅️ 返回域名管理", "callback_data": "domains"}]],
+                buttons=[[
+                    {"text": "⬅️ 返回域名管理", "callback_data": "domains"},
+                    {"text": "❌ 关闭", "callback_data": "close"},
+                ]],
                 chat_id=chat_id,
                 edit_msg_id=edit_msg_id,
                 reply_to=reply_to,
             )
             return
         buttons = [
-            [{"text": f"🗑 {domain}", "callback_data": f"deldom:{idx}"}]
-            for idx, domain in enumerate(domains)
+            [{"text": f"🗑 {domain}", "callback_data": f"deldom:h:{domain_fingerprint(domain)}"}]
+            for domain in domains
         ]
-        buttons.append([{"text": "⬅️ 返回域名管理", "callback_data": "domains"}])
+        buttons.append([
+            {"text": "⬅️ 返回域名管理", "callback_data": "domains"},
+            {"text": "❌ 关闭", "callback_data": "close"},
+        ])
         await self.core.telegram.send_or_edit(
             "🗑 <b>选择要删除的域名</b>",
             buttons=buttons,
@@ -590,7 +673,10 @@ class Panels:
         if not ignored:
             await self.core.telegram.send_or_edit(
                 "🚫 <b>忽略网段列表</b>\n当前没有已忽略的网段。",
-                buttons=[[{"text": "⬅️ 返回域名管理", "callback_data": "domains"}]],
+                buttons=[[
+                    {"text": "⬅️ 返回域名管理", "callback_data": "domains"},
+                    {"text": "❌ 关闭", "callback_data": "close"},
+                ]],
                 chat_id=chat_id,
                 edit_msg_id=edit_msg_id,
                 reply_to=reply_to,
@@ -603,7 +689,10 @@ class Panels:
             [{"text": f"♻️ 恢复监控 {cidr}", "callback_data": f"restore:{cidr}"}]
             for cidr in ignored
         ]
-        buttons.append([{"text": "⬅️ 返回域名管理", "callback_data": "domains"}])
+        buttons.append([
+            {"text": "⬅️ 返回域名管理", "callback_data": "domains"},
+            {"text": "❌ 关闭", "callback_data": "close"},
+        ])
         await self.core.telegram.send_or_edit(
             "\n".join(lines), buttons=buttons, chat_id=chat_id, edit_msg_id=edit_msg_id, reply_to=reply_to
         )

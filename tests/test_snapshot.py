@@ -1,5 +1,6 @@
 import copy
 import json
+from types import SimpleNamespace
 import unittest
 from datetime import datetime
 from unittest.mock import patch
@@ -43,7 +44,7 @@ class SnapshotTests(unittest.TestCase):
             "schema app version updated_at updated_at_iso fast_interval full_interval "
             "next_fast_at summary targets".split()
         ))
-        self.assertEqual((snap["schema"], snap["app"], snap["version"]), (1, "flower-probe", "1.7.0"))
+        self.assertEqual((snap["schema"], snap["app"], snap["version"]), (1, "flower-probe", "1.7.1"))
         for key in ("schema", "updated_at", "fast_interval", "full_interval"):
             self.assertIs(type(snap[key]), int)
         self.assertEqual((snap["fast_interval"], snap["full_interval"]), (300, 1800))
@@ -78,7 +79,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.widget.build_widget_snapshot()["next_fast_at"], int(scheduled.timestamp()))
 
     def test_ordinary_numbers_and_bandwidth_survive_projection(self):
-        for name in ("节点 1", "广州-1", "香港(2)", "电信100M", "节点 123",
+        for name in ("节点1", "节点 1", "广州-1", "香港(2)", "电信100M", "节点 123",
                      "香港（１２）", "联通1000Mbps", "移动2.5G"):
             with self.subTest(name=name):
                 self.widget.state["targets"]["Z"]["name"] = name
@@ -90,6 +91,7 @@ class SnapshotTests(unittest.TestCase):
     def test_sensitive_contexts_still_fall_back(self):
         for name in ("节点 203.0.113.7/24", "节点.77", "Ｄ段 1", "尾号-2", "ID=12",
                      "节点：443", "端口 80", "port=22", "TCP/443", "8443",
+                     "443端口", "节点443端口", "80port", "80 port", "443tcp", "443udp",
                      "群组 -100987654321", "entry。example。com", "例子.测试",
                      "Bearer abc", "aBc123Xyz456Pqr789Uv", "节点\n", "广州\x00-1",
                      "香港\u200b(2)", "节点\x7f"):
@@ -97,6 +99,38 @@ class SnapshotTests(unittest.TestCase):
                 self.widget.state["targets"]["Z"]["name"] = name
                 row = self.widget.build_widget_snapshot()["targets"][0]
                 self.assertEqual((row["name"], row["display_name"]), ("", "Z"))
+
+    def test_private_values_case_insensitive_and_context_sources(self):
+        self.widget.widget_api_token = "AbCd12"
+        self.widget.telegram = SimpleNamespace(
+            token="TgSecret9",
+            url="https://api.telegram.org/bot9988:UrlTok/",
+            admin=45678,
+            chats=[-1005566, 99],
+        )
+        self.widget.state["domains"] = ["Relay.Example.ORG"]
+        self.widget.state["targets"]["Z"]["cidr"] = "198.51.100.0/24"
+
+        for leaked in (
+            "节点 abcd12",
+            "节点 ABCD12",
+            "节点 tgsecret9",
+            "节点 9988:urltok",
+            "节点 45678",
+            "节点 -1005566",
+            "节点 RELAY.EXAMPLE.ORG",
+            "节点 198.51.100.0/24",
+        ):
+            with self.subTest(leaked=leaked):
+                self.widget.state["targets"]["Z"]["name"] = leaked
+                row = self.widget.build_widget_snapshot()["targets"][0]
+                self.assertEqual((row["name"], row["display_name"]), ("", "Z"))
+
+        for safe in ("电信100M", "节点1", "节点 1", "节点99"):
+            with self.subTest(safe=safe):
+                self.widget.state["targets"]["Z"]["name"] = safe
+                row = self.widget.build_widget_snapshot()["targets"][0]
+                self.assertEqual((row["name"], row["display_name"]), (safe, safe))
 
     def test_no_sensitive_display_or_raw_error(self):
         private = ("203.0.113.7", "203.0.113.0/24", ".77", "入口:8443", "entry.example.com",
@@ -117,10 +151,10 @@ class SnapshotTests(unittest.TestCase):
                 for secret in private:
                     self.assertNotIn(secret, serialized)
 
-    @patch("flower_probe.widget.urllib.request.urlopen")
-    def test_push_identity(self, urlopen):
+    @patch("flower_probe.widget._WIDGET_PUSH_OPENER.open")
+    def test_push_identity(self, opener_open):
         self.widget.widget_push_url = "https://entry.example.com/api/push"
         self.widget._post_widget_snapshot_sync(b"{}")
-        request = urlopen.call_args.args[0]
-        self.assertEqual(request.get_header("User-agent"), "FlowerProbe/1.7.0")
+        request = opener_open.call_args.args[0]
+        self.assertEqual(request.get_header("User-agent"), "FlowerProbe/1.7.1")
         self.assertEqual(request.get_header("Authorization"), "Bearer example-push")

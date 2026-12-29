@@ -1,4 +1,6 @@
+import hashlib
 import html
+import ipaddress
 from datetime import datetime
 
 from ..config import (
@@ -24,12 +26,15 @@ READ_COMMANDS = {
     "status": ADMIN_COMMANDS["status"],
     "help": ADMIN_COMMANDS["help"],
 }
+def _group_command_desc(desc, role_tag):
+    emoji, sep, rest = desc.partition(" ")
+    if not sep:
+        return f"[{role_tag}] {desc}"
+    return f"{emoji} [{role_tag}] {rest}"
+
+
 GROUP_ADMIN_COMMANDS = {
-    name: (
-        f"{desc[:2]} [访客]{desc[2:]}"
-        if name in READ_COMMANDS
-        else f"{desc[:2]} [管理]{desc[2:]}"
-    )
+    name: _group_command_desc(desc, "访客" if name in READ_COMMANDS else "管理")
     for name, desc in ADMIN_COMMANDS.items()
 }
 ACCESS_COMMANDS = {
@@ -168,6 +173,21 @@ def code(value):
     return f"<code>{esc(value)}</code>"
 
 
+def cidr_fingerprint(cidr):
+    return hashlib.sha256(str(cidr).encode("utf-8")).hexdigest()[:6]
+
+
+def domain_fingerprint(domain):
+    return hashlib.sha256(str(domain).encode("utf-8")).hexdigest()[:8]
+
+
+def _pinned_host_tag(pinned_ip):
+    try:
+        return f".{int(ipaddress.IPv4Address(pinned_ip)) % 256}"
+    except ValueError:
+        return str(pinned_ip)
+
+
 def target_title_plain(label, target=None):
     name = (target or {}).get("name", "").strip()
     return f"{name} ({label})" if name else label
@@ -230,7 +250,7 @@ STATUS_LABELS = {
 
 def describe_change_reason(previous, current, duration_text="", meta=None):
     if not previous:
-        return "📌 首次探测记录"
+        return "📝 首次探测记录"
     meta = meta or {}
     prev_status = previous[0]
     curr_status = current[0]
@@ -255,31 +275,40 @@ def describe_change_reason(previous, current, duration_text="", meta=None):
             return "，".join(parts)
         if added and removed:
             return (
-                f"📌 新增 {format_ip_list_html(added)} · "
+                f"📝 新增 {format_ip_list_html(added)} · "
                 f"离线 {format_ip_list_html(removed)}（剩余 {online_count} 个在线）"
             )
         if added:
             prefix = "发现新 IP" if len(truly_new) == len(added) else "新增可用 IP"
-            return f"📌 {prefix}（+{len(added)}）：{format_ip_list_html(added)}"
+            return f"📝 {prefix}（+{len(added)}）：{format_ip_list_html(added)}"
         if removed:
             suffix = f"，当前最优 {code(best_ip)}" if best_ip else ""
             return (
-                f"📌 离线 IP：{format_ip_list_html(removed)}"
+                f"📝 离线 IP：{format_ip_list_html(removed)}"
                 f"（剩余 {online_count} 个在线{suffix}）"
             )
 
     prev_tag = STATUS_LABELS.get(prev_status, esc(prev_status))
     curr_tag = STATUS_LABELS.get(curr_status, esc(curr_status))
     dur_suffix = f"（持续 {duration_text}）" if duration_text else ""
+    prefix_icon = "📌" if (pinned_lost and pinned_ip) else "📝"
     if prev_status == "degraded" and curr_status == "online":
-        return f"📌 🟡 波动 → 🟢 恢复正常{dur_suffix}"
-    if prev_status in {"offline", "unstable", "error"} and curr_status == "online":
-        return f"📌 {prev_tag} → 🟢 恢复在线{dur_suffix}"
-    if prev_status == "online" and curr_status == "degraded":
-        return "📌 🟢 在线 → 🟡 入口波动"
-    if curr_status in {"offline", "unstable", "error"} and pinned_lost and pinned_ip:
+        base = f"{prefix_icon} 🟡 波动 → 🟢 恢复正常{dur_suffix}"
+    elif prev_status in {"offline", "unstable", "error"} and curr_status == "online":
+        base = f"{prefix_icon} {prev_tag} → 🟢 恢复在线{dur_suffix}"
+    elif prev_status == "online" and curr_status == "degraded":
+        base = f"{prefix_icon} 🟢 在线 → 🟡 入口波动"
+    elif curr_status in {"offline", "unstable", "error"} and pinned_lost and pinned_ip:
         return f"📌 {prev_tag} → {curr_tag}（含在用 IP {code(pinned_ip)}）"
-    return f"📌 {prev_tag} → {curr_tag}"
+    else:
+        base = f"{prefix_icon} {prev_tag} → {curr_tag}"
+
+    if curr_status in {"online", "degraded"} and pinned_lost and pinned_ip:
+        parts = [f"在用 IP {code(pinned_ip)} 已失联"]
+        if best_ip:
+            parts.append(f"建议切换至当前最优 {code(best_ip)}")
+        return f"{base}；{'，'.join(parts)}"
+    return base
 
 
 def build_notification_banner(current_events):
@@ -385,12 +414,15 @@ def report_lines(
         return finalize(lines)
     if not ranked:
         detail = ("❌ 全段未连通" if status == "offline" else "⚠️ 仅单次连通，复测未确认") + incident_suffix
+        extra_lines = [detail]
+        if pinned_ip:
+            extra_lines.append(f"📌 在用 {code(_pinned_host_tag(pinned_ip))} 当前离线")
         history = result.get("history", [])
         if history:
-            lines.append(f"├ {detail}")
-            lines.append("└ 📜 历史参考：" + "、".join(code(ip) for ip in history))
-            return finalize(lines)
-        lines.append(f"└ {detail}")
+            extra_lines.append("📜 历史参考：" + format_ip_list_html(history, limit=12))
+        for idx, text in enumerate(extra_lines):
+            branch = "└" if idx == len(extra_lines) - 1 else "├"
+            lines.append(f"{branch} {text}")
         return finalize(lines)
     degraded_reason = result.get("degraded_reason", "").strip()
     if status == "degraded" and degraded_reason:
@@ -410,15 +442,17 @@ def report_lines(
     display_items = sorted(ranked, key=lambda item: ip_sort_key(item["ip"]))
     best_ip = best["ip"] if best else None
     new_set = set(new_ips or ())
+    ranked_ips = {item["ip"] for item in display_items}
+    pinned_offline = bool(pinned_ip and pinned_ip not in ranked_ips)
     last_index = len(display_items) - 1
     for index, item in enumerate(display_items):
-        branch = "└" if index == last_index else "├"
+        branch = "└" if (index == last_index and not pinned_offline) else "├"
         ip = item["ip"]
         is_best = ip == best_ip
         is_pinned = bool(pinned_ip and ip == pinned_ip)
         is_new = ip in new_set
         if is_pinned and is_best:
-            mark = "📌"
+            mark = "📌⚡"
             tag = "  <b>在用·最优</b>"
             ms_html = f'<b>{item["ms"]:.2f} ms</b>'
         elif is_pinned:
@@ -437,4 +471,6 @@ def report_lines(
         lines.append(
             f'{branch} {mark} {code(ip)} · {ms_html} ({item["successes"]}/3){tag}{new_badge}'
         )
+    if pinned_offline:
+        lines.append(f"└ 📌 在用 {code(_pinned_host_tag(pinned_ip))} 当前离线")
     return finalize(lines)

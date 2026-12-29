@@ -2,7 +2,7 @@
 
 import copy
 
-from .config import MAX_DOMAINS, log, parse_candidate_ports
+from .config import MAX_DOMAINS, MAX_KNOWN_USERS, log, parse_candidate_ports
 from .state import StateStore
 
 
@@ -22,10 +22,21 @@ class Administration(StateStore):
             return
         uid = user.get("id")
         username = (user.get("username") or "").strip().lower()
-        if isinstance(uid, int) and uid > 0 and username:
+        if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0 and username:
             known = self.state.setdefault("known_users", {})
             if known.get(username) != uid:
+                known.pop(username, None)
                 known[username] = uid
+            if len(known) > MAX_KNOWN_USERS:
+                protected = set(self.state.get("authorized_users", []))
+                admin_id = getattr(getattr(self, "telegram", None), "admin", None)
+                if isinstance(admin_id, int):
+                    protected.add(admin_id)
+                for uname in list(known):
+                    if len(known) <= MAX_KNOWN_USERS:
+                        break
+                    if known[uname] not in protected:
+                        known.pop(uname, None)
 
     def can_read(self, user_id):
         return user_id == self.telegram.admin or user_id in self.state["authorized_users"]
@@ -65,13 +76,18 @@ class Administration(StateStore):
                     return None
                 existing.append(domain)
                 added.append(domain)
-        self.commit(proposed)
+        if added:
+            self.commit(proposed)
         return added
 
     def remove_domain(self, label):
         proposed = copy.deepcopy(self.state)
-        proposed["domains"] = [d for d in proposed["domains"] if d != label]
+        remaining = [d for d in proposed["domains"] if d != label]
+        if len(remaining) == len(proposed["domains"]):
+            return False
+        proposed["domains"] = remaining
         self.commit(proposed)
+        return True
 
     def change_target(self, label, action, target=None):
         proposed = copy.deepcopy(self.state)
@@ -115,6 +131,10 @@ class Administration(StateStore):
 
     def rename_target(self, old_label, new_label, new_name):
         proposed = copy.deepcopy(self.state)
+        if old_label not in proposed["targets"]:
+            raise ValueError("原入口不存在")
+        if new_label != old_label and new_label in proposed["targets"]:
+            raise ValueError("目标代号已存在")
         if new_label != old_label:
             new_targets = {}
             for key, value in proposed["targets"].items():
@@ -148,3 +168,4 @@ class Administration(StateStore):
             else:
                 proposed["targets"][old_label].pop("name", None)
         self.commit(proposed)
+        self.schedule_widget_push(reason="target:rename")
