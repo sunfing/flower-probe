@@ -3,7 +3,7 @@
 // icon-color: teal; icon-glyph: broadcast-tower;
 
 /**
- * Flower Probe v1.7.1 · iOS Scriptable 桌面小组件
+ * Flower Probe v1.7.2 · iOS Scriptable 桌面小组件
  *
  * 兼容两种数据通道（同一份脱敏 JSON 格式，不展示任何 IP）：
  *   - 方案 A（推荐）：Cloudflare Worker + KV 推送（apiUrl 填 https://你的worker域名/api/status）

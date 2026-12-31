@@ -47,7 +47,7 @@ class WidgetAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_health_is_public(self):
         status, _, body = await self.request("GET", "/healthz")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"ok": True, "version": "1.7.1"})
+        self.assertEqual(json.loads(body), {"ok": True, "version": "1.7.2"})
         self.widget.build_widget_snapshot.assert_not_called()
 
     async def test_auth_before_snapshot(self):

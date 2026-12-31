@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from ..config import BEIJING_TZ, log
 from .formatting import (
     build_notification_banner, cidr_fingerprint, describe_change_reason, esc,
-    estimate_probe_seconds, format_duration, format_elapsed_cn, format_eta, report_lines,
+    estimate_probe_seconds, format_duration, format_elapsed_cn, format_eta,
+    format_today_summary, report_lines,
 )
 
 
@@ -93,12 +94,21 @@ class ProbePresentation:
         blocks = [banner]
         baselines = self.core.state.get("baselines", {})
         pinned_ips = self.core.state.get("pinned_ips", {})
-        for label, result, _, change_reason, _, meta in current_events:
+        for label, result, _, change_reason, prev_key, meta in current_events:
             target = self.core.state["targets"].get(label, {})
             new_ips_for_card = (
                 (meta or {}).get("added_ips")
                 if not manual and (meta or {}).get("added_ips") and result.get("status") in {"online", "degraded"}
                 else None
+            )
+            raw_today = (meta or {}).get("today_summary")
+            if raw_today is None and hasattr(self.core, "today_summary"):
+                raw_today = self.core.today_summary(label)
+            today_text = format_today_summary(
+                raw_today,
+                mode="status" if manual else "alert",
+                curr_status=result.get("status", ""),
+                prev_status=prev_key[0] if prev_key else "",
             )
             blocks.append("\n".join(report_lines(
                 label, result,
@@ -109,6 +119,7 @@ class ProbePresentation:
                 incident_duration=self.incident_duration_text(label),
                 pinned_ip=pinned_ips.get(label),
                 new_ips=new_ips_for_card,
+                today_summary=today_text,
             )))
         blocks.append(f"🕒 <i>{datetime.now(BEIJING_TZ):%Y-%m-%d %H:%M:%S} (UTC+8)</i>")
         return "\n\n".join(blocks)

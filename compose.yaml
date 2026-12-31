@@ -1,6 +1,6 @@
 services:
   app:
-    image: ghcr.io/sunfing/flower-probe:1.7.1
+    image: ghcr.io/sunfing/flower-probe:1.7.2
     container_name: flower-probe
     restart: always
     init: true

@@ -13,7 +13,7 @@ from ..state import status_sort_key
 from .formatting import (
     ADMIN_COMMANDS, GROUP_ADMIN_COMMANDS, READ_COMMANDS, cidr_fingerprint, code,
     domain_fingerprint, esc, format_interval, format_interval_short, format_ports_html,
-    format_uptime, report_lines, target_title_html, target_title_plain,
+    format_today_summary, format_uptime, report_lines, target_title_html, target_title_plain,
 )
 
 
@@ -813,6 +813,12 @@ class Panels:
                     if label is not None
                     else ""
                 )
+                raw_today = (
+                    self.core.today_summary(name, ref_bj=now_utc.astimezone(BEIJING_TZ))
+                    if hasattr(self.core, "today_summary")
+                    else None
+                )
+                today_text = format_today_summary(raw_today, mode="status")
                 blocks.append("\n".join(report_lines(
                     name,
                     res,
@@ -823,6 +829,7 @@ class Panels:
                     show_time=stale,
                     pinned_ip=pinned_ips.get(name),
                     ring24h=ring24h,
+                    today_summary=today_text,
                 )))
             else:
                 icon = "⚪" if enabled else "⏸"

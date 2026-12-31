@@ -190,6 +190,7 @@ class StateStore:
         self.state.setdefault("ignored_cidrs", [])
         self.state.setdefault("baselines", {})
         self.state.setdefault("incident_since", {})
+        self.state.setdefault("recovery_streak", {})
         self.state.setdefault("pinned_ips", {})
         self.state.setdefault("daily_stats", {})
         self.state.setdefault("hourly_ring", {})

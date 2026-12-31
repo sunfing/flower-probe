@@ -1,5 +1,5 @@
 /**
- * Flower Probe v1.7.1 · Cloudflare Worker + KV 快照中转（方案 A：零内网暴露）
+ * Flower Probe v1.7.2 · Cloudflare Worker + KV 快照中转（方案 A：零内网暴露）
  *
  * 部署步骤（约 3 分钟）：
  * 1. 登录 Cloudflare Dashboard -> Storage & Databases -> KV，新建命名空间（例如 flower-probe-kv）。
@@ -18,7 +18,7 @@
  *      - token  = "<你的 READ_TOKEN（或 PUSH_TOKEN）>"
  */
 
-const VERSION = "1.7.1";
+const VERSION = "1.7.2";
 const KV_KEY = "latest";
 const MAX_BODY_BYTES = 65536;
 

@@ -121,6 +121,7 @@ class Administration(StateStore):
             proposed["notified"].pop(label, None)
             proposed.setdefault("baselines", {}).pop(label, None)
             proposed.setdefault("incident_since", {}).pop(label, None)
+            proposed.setdefault("recovery_streak", {}).pop(label, None)
             proposed.setdefault("pinned_ips", {}).pop(label, None)
             for day_map in proposed.get("daily_stats", {}).values():
                 if isinstance(day_map, dict):
@@ -155,6 +156,8 @@ class Administration(StateStore):
                 proposed["baselines"][new_label] = proposed["baselines"].pop(old_label)
             if old_label in proposed.get("incident_since", {}):
                 proposed["incident_since"][new_label] = proposed["incident_since"].pop(old_label)
+            if old_label in proposed.get("recovery_streak", {}):
+                proposed["recovery_streak"][new_label] = proposed["recovery_streak"].pop(old_label)
             if old_label in proposed.get("pinned_ips", {}):
                 proposed["pinned_ips"][new_label] = proposed["pinned_ips"].pop(old_label)
             for day_map in proposed.get("daily_stats", {}).values():

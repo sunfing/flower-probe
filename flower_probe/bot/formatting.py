@@ -358,6 +358,69 @@ def build_notification_banner(current_events):
     return "🔔 <b>入口状态变更通知</b>"
 
 
+def format_today_summary(summary, *, mode="status", curr_status="", prev_status=""):
+    if not isinstance(summary, dict):
+        return ""
+    deg_cnt = int(summary.get("degraded_count", 0) or 0)
+    deg_sec = int(summary.get("degraded_sec", 0) or 0)
+    out_cnt = int(summary.get("outage_count", 0) or 0)
+    out_sec = int(summary.get("downtime_sec", 0) or 0)
+    if not (deg_cnt or deg_sec or out_cnt or out_sec):
+        return ""
+
+    def _part(kind, count, sec, *, ordinal=False, total_prefix=False):
+        dur = format_elapsed_cn(sec) if sec > 0 else ""
+        if ordinal and count > 0:
+            if dur:
+                return f"第 {count} 次{kind}（此前累计 {dur}）"
+            return f"第 {count} 次{kind}"
+        if count > 0:
+            if dur:
+                prefix = "共 " if total_prefix else ""
+                return f"{kind} {count} 次（{prefix}{dur}）"
+            return f"{kind} {count} 次"
+        if dur:
+            prefix = "共 " if total_prefix else ""
+            return f"{kind} {prefix}{dur}"
+        return ""
+
+    if mode == "alert":
+        entering_degraded = (
+            curr_status in {"degraded", "unstable"}
+            and prev_status not in {"degraded", "unstable"}
+        )
+        entering_offline = (
+            curr_status in {"offline", "error"}
+            and prev_status not in {"offline", "error"}
+        )
+        parts = []
+        if entering_degraded:
+            if deg_cnt or deg_sec:
+                parts.append(_part("波动", deg_cnt, deg_sec, ordinal=True))
+            if out_cnt or out_sec:
+                parts.append(_part("离线", out_cnt, out_sec))
+        elif entering_offline:
+            if out_cnt or out_sec:
+                parts.append(_part("离线", out_cnt, out_sec, ordinal=True))
+            if deg_cnt or deg_sec:
+                parts.append(_part("波动", deg_cnt, deg_sec))
+        else:
+            if deg_cnt or deg_sec:
+                parts.append(_part("波动", deg_cnt, deg_sec, total_prefix=True))
+            if out_cnt or out_sec:
+                parts.append(_part("离线", out_cnt, out_sec, total_prefix=True))
+        parts = [p for p in parts if p]
+        return f"今日累计：{' · '.join(parts)}" if parts else ""
+
+    parts = []
+    if deg_cnt or deg_sec:
+        parts.append(_part("波动", deg_cnt, deg_sec))
+    if out_cnt or out_sec:
+        parts.append(_part("离线", out_cnt, out_sec))
+    parts = [p for p in parts if p]
+    return f"今日：{' · '.join(parts)}" if parts else ""
+
+
 def report_lines(
     label,
     result,
@@ -371,6 +434,7 @@ def report_lines(
     pinned_ip=None,
     new_ips=None,
     ring24h="",
+    today_summary="",
 ):
     probe_time = datetime.fromisoformat(result["time"])
     beijing_time = probe_time.astimezone(BEIJING_TZ)
@@ -410,11 +474,17 @@ def report_lines(
         return body_lines
 
     if status == "error":
-        lines.append(f'└ ❗ 探测失败：{esc(result["error"])}{incident_suffix}')
+        if today_summary:
+            lines.append(f'├ ❗ 探测失败：{esc(result["error"])}{incident_suffix}')
+            lines.append(f"└ 📅 {today_summary}")
+        else:
+            lines.append(f'└ ❗ 探测失败：{esc(result["error"])}{incident_suffix}')
         return finalize(lines)
     if not ranked:
         detail = ("❌ 全段未连通" if status == "offline" else "⚠️ 仅单次连通，复测未确认") + incident_suffix
         extra_lines = [detail]
+        if today_summary:
+            extra_lines.append(f"📅 {today_summary}")
         if pinned_ip:
             extra_lines.append(f"📌 在用 {code(_pinned_host_tag(pinned_ip))} 当前离线")
         history = result.get("history", [])
@@ -438,6 +508,8 @@ def report_lines(
         delta_pct = (best["ms"] - effective_baseline) / effective_baseline * 100
         delta_text = "持平" if abs(delta_pct) < 0.1 else f"当前 {delta_pct:+.1f}%"
         lines.append(f"├ 📊 基线 {effective_baseline:.2f} ms（{delta_text}）")
+    if today_summary:
+        lines.append(f"├ 📅 {today_summary}")
 
     display_items = sorted(ranked, key=lambda item: ip_sort_key(item["ip"]))
     best_ip = best["ip"] if best else None

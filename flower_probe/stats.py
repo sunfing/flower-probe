@@ -112,10 +112,10 @@ class Statistics:
                     dt_sec = int(round(raw_dt))
             except (ValueError, TypeError):
                 dt_sec = 0
-        if dt_sec > 0:
-            if status in {"offline", "error"}:
+        if dt_sec > 0 and prev_st:
+            if prev_st in {"offline", "error"}:
                 bucket["downtime_sec"] += dt_sec
-            elif status in {"degraded", "unstable"}:
+            elif prev_st in {"degraded", "unstable"}:
                 bucket["degraded_sec"] += dt_sec
 
         last_map[label] = {
@@ -124,6 +124,28 @@ class Statistics:
         }
 
         self.prune_daily_stats(now_bj)
+
+    def today_summary(self, label, ref_bj=None):
+        now_bj = ref_bj or datetime.now(BEIJING_TZ)
+        day_key = now_bj.strftime("%Y-%m-%d")
+        daily = self.state.get("daily_stats")
+        if not isinstance(daily, dict):
+            return None
+        day_map = daily.get(day_key)
+        if not isinstance(day_map, dict):
+            return None
+        bucket = day_map.get(label)
+        if not isinstance(bucket, dict):
+            return None
+        summary = {
+            "degraded_count": int(bucket.get("degraded_count", 0) or 0),
+            "degraded_sec": int(bucket.get("degraded_sec", 0) or 0),
+            "outage_count": int(bucket.get("outage_count", 0) or 0),
+            "downtime_sec": int(bucket.get("downtime_sec", 0) or 0),
+        }
+        if not any(summary.values()):
+            return None
+        return summary
 
     def prune_daily_stats(self, ref_bj=None):
         daily = self.state.get("daily_stats")

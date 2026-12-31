@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.7.2"
 BEIJING_TZ = timezone(timedelta(hours=8))
 STATE = Path("/data/state.json")
 DEFAULT_TARGETS = Path(__file__).resolve().parent.parent / "targets.json"
@@ -90,6 +90,7 @@ BASELINE_EMA_UP_ALPHA_FAST = 0.015
 BASELINE_FREEZE_RATIO = 1.25
 BASELINE_FREEZE_DELTA_MS = 8.0
 RECHECK_DELAY_SECONDS = 12
+DEGRADED_RECOVERY_CONFIRM_ROUNDS = 2
 DOH_ENDPOINTS = (
     "https://223.5.5.5/resolve",
     "https://223.6.6.6/resolve",

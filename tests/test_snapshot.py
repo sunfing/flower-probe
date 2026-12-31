@@ -44,7 +44,7 @@ class SnapshotTests(unittest.TestCase):
             "schema app version updated_at updated_at_iso fast_interval full_interval "
             "next_fast_at summary targets".split()
         ))
-        self.assertEqual((snap["schema"], snap["app"], snap["version"]), (1, "flower-probe", "1.7.1"))
+        self.assertEqual((snap["schema"], snap["app"], snap["version"]), (1, "flower-probe", "1.7.2"))
         for key in ("schema", "updated_at", "fast_interval", "full_interval"):
             self.assertIs(type(snap[key]), int)
         self.assertEqual((snap["fast_interval"], snap["full_interval"]), (300, 1800))
@@ -156,5 +156,5 @@ class SnapshotTests(unittest.TestCase):
         self.widget.widget_push_url = "https://entry.example.com/api/push"
         self.widget._post_widget_snapshot_sync(b"{}")
         request = opener_open.call_args.args[0]
-        self.assertEqual(request.get_header("User-agent"), "FlowerProbe/1.7.1")
+        self.assertEqual(request.get_header("User-agent"), "FlowerProbe/1.7.2")
         self.assertEqual(request.get_header("Authorization"), "Bearer example-push")

@@ -598,3 +598,99 @@ class BotInteractionsTests(ServiceCase):
         service.state["targets"].pop("NODE1")
         await service.bot.apply_change(del_nonce)
         self.assertIn("已不存在", service.telegram.send_or_edit.await_args.args[0])
+
+    async def test_today_summary_rendering_in_alerts_and_status(self):
+        from datetime import datetime
+        from flower_probe.bot.formatting import format_today_summary
+        from flower_probe.config import BEIJING_TZ
+        from flower_probe.probing import ProbeEvent
+
+        # Alert formatting: first fluctuation, second fluctuation, recovery
+        self.assertEqual(
+            format_today_summary(
+                {"degraded_count": 1, "degraded_sec": 0, "outage_count": 0, "downtime_sec": 0},
+                mode="alert",
+                curr_status="degraded",
+                prev_status="online",
+            ),
+            "今日累计：第 1 次波动",
+        )
+        self.assertEqual(
+            format_today_summary(
+                {"degraded_count": 2, "degraded_sec": 2100, "outage_count": 0, "downtime_sec": 0},
+                mode="alert",
+                curr_status="degraded",
+                prev_status="online",
+            ),
+            "今日累计：第 2 次波动（此前累计 35 分钟）",
+        )
+        self.assertEqual(
+            format_today_summary(
+                {"degraded_count": 2, "degraded_sec": 2400, "outage_count": 0, "downtime_sec": 0},
+                mode="alert",
+                curr_status="online",
+                prev_status="degraded",
+            ),
+            "今日累计：波动 2 次（共 40 分钟）",
+        )
+        self.assertEqual(format_today_summary(None, mode="status"), "")
+
+        service = self._new_service()
+        today_key = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+        service.state["targets"] = {
+            "SHCU": {"name": "上海联通", "cidr": "203.0.113.0/24", "port": 443, "enabled": True},
+            "CLEAN": {"name": "稳定节点", "cidr": "198.51.100.0/24", "port": 443, "enabled": True},
+        }
+        now_iso = datetime.now(BEIJING_TZ).isoformat(timespec="seconds")
+        service.state["results"] = {
+            "SHCU": {
+                "status": "degraded",
+                "cidr": "203.0.113.0/24",
+                "port": 443,
+                "degraded_reason": "延迟升高（基线 25.00 ms → 87.00 ms，3.5× / +62 ms）",
+                "ranked": [{"ip": "203.0.113.150", "ms": 87.0, "successes": 3}],
+                "time": now_iso,
+            },
+            "CLEAN": {
+                "status": "online",
+                "cidr": "198.51.100.0/24",
+                "port": 443,
+                "ranked": [{"ip": "198.51.100.10", "ms": 18.0, "successes": 3}],
+                "time": now_iso,
+            },
+        }
+        service.state["daily_stats"] = {
+            today_key: {
+                "SHCU": {
+                    "degraded_count": 2,
+                    "degraded_sec": 2100,
+                    "outage_count": 0,
+                    "downtime_sec": 0,
+                },
+                "CLEAN": {
+                    "degraded_count": 0,
+                    "degraded_sec": 0,
+                    "outage_count": 0,
+                    "downtime_sec": 0,
+                },
+            }
+        }
+
+        # /status shows today summary ONLY for entries with anomalies today
+        await service.bot.show_status()
+        status_text = service.telegram.send_or_edit.await_args.args[0]
+        self.assertIn("📅 今日：波动 2 次（35 分钟）", status_text)
+        self.assertEqual(status_text.count("📅 今日："), 1)
+
+        # Alert delivery embeds alert-mode cumulative line
+        event = ProbeEvent(
+            label="SHCU",
+            result=service.state["results"]["SHCU"],
+            current=["degraded", ["203.0.113.150"]],
+            previous=["online", ["203.0.113.150"]],
+            recovered_seconds=None,
+            meta={"today_summary": service.today_summary("SHCU")},
+        )
+        await service.bot.deliver_probe_events([event], False, 1.5, None, None, None)
+        alert_text = service.telegram.send.await_args.args[0]
+        self.assertIn("📅 今日累计：第 2 次波动（此前累计 35 分钟）", alert_text)

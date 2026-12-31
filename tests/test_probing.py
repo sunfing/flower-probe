@@ -214,3 +214,89 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         messages = [c.args[1] for c in probing.log.call_args_list if len(c.args) >= 2]
         self.assertTrue(any("best=203.0.113.5" in msg for msg in messages))
         self.assertFalse(any("main=" in msg for msg in messages))
+
+    async def test_degraded_recovery_requires_two_consecutive_normal_rounds(self):
+        self.service.latency_profile = "balanced"
+        self.service.state["notified"]["A"] = ["degraded", [self.ip]]
+        self.service.state["baselines"] = {"A": 25.0}
+        self.service.state["incident_since"] = {"A": "2026-12-31T06:00:00+00:00"}
+
+        normal_1 = {
+            "status": "online", "cidr": self.target["cidr"], "port": 443,
+            "ranked": [{"ip": self.ip, "ms": 26.0, "successes": 3}],
+            "time": "2026-12-31T06:05:00+00:00",
+        }
+        spike = {
+            "status": "online", "cidr": self.target["cidr"], "port": 443,
+            "ranked": [{"ip": self.ip, "ms": 90.0, "successes": 3}],
+            "time": "2026-12-31T06:10:00+00:00",
+        }
+        normal_2 = {
+            "status": "online", "cidr": self.target["cidr"], "port": 443,
+            "ranked": [{"ip": self.ip, "ms": 26.0, "successes": 3}],
+            "time": "2026-12-31T06:15:00+00:00",
+        }
+        normal_3 = {
+            "status": "online", "cidr": self.target["cidr"], "port": 443,
+            "ranked": [{"ip": self.ip, "ms": 25.5, "successes": 3}],
+            "time": "2026-12-31T06:20:00+00:00",
+        }
+        self.full.side_effect = [normal_1, spike, normal_2, normal_3]
+
+        # Round 1: first normal reading stays degraded pending 1/2 confirmation
+        await self.service.probe(["A"], manual=False)
+        self.assertEqual(self.service.state["results"]["A"]["status"], "degraded")
+        self.assertIn("1/2", self.service.state["results"]["A"]["degraded_reason"])
+        self.assertEqual(self.service.state["recovery_streak"].get("A"), 1)
+        self.assertEqual(self.service.state["baselines"]["A"], 25.0)
+        self.assertIn("A", self.service.state["incident_since"])
+        self.service.telegram.send.assert_not_awaited()
+
+        # Round 2: spikes again -> resets streak, still no false recovery/re-alert spam
+        await self.service.probe(["A"], manual=False)
+        self.assertEqual(self.service.state["results"]["A"]["status"], "degraded")
+        self.assertNotIn("A", self.service.state["recovery_streak"])
+        self.service.telegram.send.assert_not_awaited()
+
+        # Round 3: first normal reading again -> 1/2 pending
+        await self.service.probe(["A"], manual=False)
+        self.assertEqual(self.service.state["results"]["A"]["status"], "degraded")
+        self.assertEqual(self.service.state["recovery_streak"].get("A"), 1)
+        self.service.telegram.send.assert_not_awaited()
+
+        # Round 4: second consecutive normal reading -> confirmed recovery!
+        await self.service.probe(["A"], manual=False)
+        self.assertEqual(self.service.state["results"]["A"]["status"], "online")
+        self.assertNotIn("A", self.service.state["recovery_streak"])
+        self.assertNotIn("A", self.service.state["incident_since"])
+        self.assertEqual(self.service.state["notified"]["A"], ["online", [self.ip]])
+        self.service.telegram.send.assert_awaited_once()
+        self.assertIn("恢复正常", self.service.telegram.send.await_args.args[0])
+
+    async def test_pending_recovery_streak_does_not_delay_offline_or_manual_mutation(self):
+        self.service.latency_profile = "balanced"
+        self.service.state["notified"]["A"] = ["degraded", [self.ip]]
+        self.service.state["baselines"] = {"A": 25.0}
+        self.service.state["recovery_streak"] = {"A": 1}
+
+        # Manual normal probe must not consume or alter recovery_streak
+        manual_sample = {
+            "status": "online", "cidr": self.target["cidr"], "port": 443,
+            "ranked": [{"ip": self.ip, "ms": 25.0, "successes": 3}],
+            "time": "2026-12-31T06:06:00+00:00",
+        }
+        offline_sample = {
+            "status": "offline", "cidr": self.target["cidr"], "port": 443,
+            "ranked": [], "history": [5],
+            "time": "2026-12-31T06:10:00+00:00",
+        }
+        self.full.side_effect = [manual_sample, offline_sample]
+
+        await self.service.probe(["A"], manual=True)
+        self.assertEqual(self.service.state["recovery_streak"].get("A"), 1)
+
+        # Scheduled offline probe immediately clears streak and alerts
+        await self.service.probe(["A"], manual=False)
+        self.assertEqual(self.service.state["results"]["A"]["status"], "offline")
+        self.assertNotIn("A", self.service.state["recovery_streak"])
+        self.service.telegram.send.assert_awaited_once()

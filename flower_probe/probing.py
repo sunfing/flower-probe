@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .config import RECHECK_DELAY_SECONDS, log
+from .config import BEIJING_TZ, DEGRADED_RECOVERY_CONFIRM_ROUNDS, RECHECK_DELAY_SECONDS, log
 from .health import (
     best_ranked_item, evaluate_degradation, ip_sort_key, notified_ips,
     result_key, update_baseline_ema,
@@ -147,6 +147,8 @@ class ProbeService:
             return None
 
         if result["status"] != "online":
+            if not manual:
+                self.state.setdefault("recovery_streak", {}).pop(label, None)
             if result["status"] == "error":
                 log("WARN", f"Probe {label}: error ({result['error']})")
             else:
@@ -173,6 +175,31 @@ class ProbeService:
                 return None
 
         recheck_error = result.pop("_recheck_error", False)
+        if not manual:
+            streaks = self.state.setdefault("recovery_streak", {})
+            if result["status"] != "online" or is_degraded:
+                streaks.pop(label, None)
+            elif (
+                was_degraded
+                and DEGRADED_RECOVERY_CONFIRM_ROUNDS > 1
+                and (self.latency_profile != "off" or self.loss_alert)
+            ):
+                streak = int(streaks.get(label, 0) or 0) + 1
+                if streak < DEGRADED_RECOVERY_CONFIRM_ROUNDS:
+                    streaks[label] = streak
+                    is_degraded = True
+                    reason = f"波动缓解待确认（{streak}/{DEGRADED_RECOVERY_CONFIRM_ROUNDS}）"
+                    top = result["ranked"][0]
+                    log(
+                        "INFO",
+                        f"Probe {label}: degradation recovery pending "
+                        f"({streak}/{DEGRADED_RECOVERY_CONFIRM_ROUNDS}) "
+                        f"best={top['ip']} {top['ms']:.2f}ms",
+                    )
+                else:
+                    streaks.pop(label, None)
+            else:
+                streaks.pop(label, None)
         if result["status"] == "online":
             # Reacquire after await: a concurrent edit can replace the entire state.
             baselines = self.state.setdefault("baselines", {})
@@ -382,6 +409,12 @@ class ProbeService:
             self.record_daily_stats(
                 label, result, previous, current, prev_result, ip_changed=member_changed
             )
+        if hasattr(self, "today_summary"):
+            try:
+                ref_bj = datetime.fromisoformat(result["time"]).astimezone(BEIJING_TZ)
+            except (KeyError, ValueError, TypeError):
+                ref_bj = None
+            event_meta["today_summary"] = self.today_summary(label, ref_bj=ref_bj)
         self.record_hourly_ring(label, result, allow_existing=(not manual))
         if not manual and self._silent_change(label, previous, current, event_meta):
             self.state["notified"][label] = current
