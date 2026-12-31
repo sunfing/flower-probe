@@ -40,9 +40,50 @@ const cacheDir = fm.joinPath(fm.documentsDirectory(), "flower_probe_cache");
 if (!fm.fileExists(cacheDir)) fm.createDirectory(cacheDir);
 const cacheFile = fm.joinPath(cacheDir, "latest_snapshot.json");
 
-const MEDIUM_HEATMAP_WIDTH = 132;
-const LARGE_HEATMAP_WIDTH = 268;
 const CLOCK_SKEW_TOLERANCE_SEC = 300;
+
+function widgetMetrics() {
+  let screenW = 393;
+  try {
+    if (typeof Device !== "undefined" && Device && typeof Device.screenSize === "function") {
+      const s = Device.screenSize();
+      if (
+        s &&
+        typeof s.width === "number" &&
+        typeof s.height === "number" &&
+        Number.isFinite(s.width) &&
+        Number.isFinite(s.height) &&
+        s.width > 0 &&
+        s.height > 0
+      ) {
+        screenW = Math.min(s.width, s.height);
+      }
+    }
+  } catch (_err) {}
+
+  let smallW = 158;
+  let wideW = 338;
+  if (screenW >= 428) {
+    smallW = 170;
+    wideW = 364;
+  } else if (screenW >= 414) {
+    smallW = 169;
+    wideW = 360;
+  } else if (screenW >= 402) {
+    smallW = 162;
+    wideW = 348;
+  } else if (screenW >= 390) {
+    smallW = 158;
+    wideW = 338;
+  } else if (screenW >= 375) {
+    smallW = 148;
+    wideW = 321;
+  } else {
+    smallW = 141;
+    wideW = 292;
+  }
+  return { screenW, smallW, wideW };
+}
 
 const SERVER_ERROR_MESSAGES = {
   unauthorized: "鉴权失败（401），请检查 token",
@@ -562,16 +603,19 @@ function buildSmallWidget(w, titleText, meta, pal) {
     if (i < shown.length - 1) w.addSpacer(3);
   }
 
-  w.addSpacer();
-  addFooter(w, meta.collapsed, overflowCount, pal, true);
+  if (meta.collapsed.length > 0 || overflowCount > 0) {
+    w.addSpacer(6);
+    addFooter(w, meta.collapsed, overflowCount, pal, true);
+  }
 }
 
-function buildMediumCard(parent, item, pal, compactCard) {
+function buildMediumCard(parent, item, pal, compactCard, cardW, heatmapW) {
   const norm = normalizeStatus(item.status);
   const card = parent.addStack();
   card.layoutVertically();
   card.cornerRadius = 9;
   card.setPadding(compactCard ? 5 : 7, 8, compactCard ? 5 : 7, 8);
+  card.size = new Size(cardW, 0);
   card.backgroundColor =
     norm === "degraded" ? pal.cardWarn : norm === "offline" ? pal.cardErr : pal.card;
 
@@ -656,14 +700,14 @@ function buildMediumCard(parent, item, pal, compactCard) {
 
   card.addSpacer(compactCard ? 3 : 4);
 
-  // 第三行：24h 质量热力条
-  const img = drawHeatmapImage(item.ring24h, MEDIUM_HEATMAP_WIDTH, compactCard ? 5 : 6, pal);
+  // 第三行：24h 质量热力条（按当前机型卡片内宽满铺）
+  const img = drawHeatmapImage(item.ring24h, heatmapW, compactCard ? 5 : 6, pal);
   const imgEl = card.addImage(img);
-  imgEl.imageSize = new Size(MEDIUM_HEATMAP_WIDTH, compactCard ? 5 : 6);
+  imgEl.imageSize = new Size(heatmapW, compactCard ? 5 : 6);
   imgEl.resizable = true;
 }
 
-function buildMediumWidget(w, titleText, meta, pal) {
+function buildMediumWidget(w, titleText, meta, pal, metrics) {
   w.setPadding(10, 12, 10, 12);
   addHeader(w, titleText, meta, pal, false);
   w.addSpacer(6);
@@ -689,6 +733,9 @@ function buildMediumWidget(w, titleText, meta, pal) {
   const hasFooter = meta.collapsed.length > 0 || overflowCount > 0;
   const rowsCount = Math.ceil(visible.length / 2);
   const compactCard = rowsCount >= 3 || (rowsCount === 2 && hasFooter);
+  const cardGap = 7;
+  const cardW = Math.floor((metrics.wideW - 24 - cardGap) / 2);
+  const heatmapW = Math.max(108, cardW - 16);
 
   for (let r = 0; r < rowsCount; r += 1) {
     const row = w.addStack();
@@ -696,21 +743,19 @@ function buildMediumWidget(w, titleText, meta, pal) {
     const leftItem = visible[r * 2];
     const rightItem = visible[r * 2 + 1];
 
-    buildMediumCard(row, leftItem, pal, compactCard);
-    row.addSpacer(7);
+    buildMediumCard(row, leftItem, pal, compactCard, cardW, heatmapW);
+    row.addSpacer(cardGap);
     if (rightItem) {
-      buildMediumCard(row, rightItem, pal, compactCard);
+      buildMediumCard(row, rightItem, pal, compactCard, cardW, heatmapW);
     } else {
-      // 奇数项时用与左卡相同的边距和透明宽基准占位，防止右侧塌缩导致左卡拉宽
+      // 奇数项时保持与左卡同宽占位，防止右侧塌缩导致左卡拉宽
       const placeholder = row.addStack();
       placeholder.layoutVertically();
       placeholder.setPadding(compactCard ? 5 : 7, 8, compactCard ? 5 : 7, 8);
-      const phLine = placeholder.addStack();
-      phLine.layoutHorizontally();
-      phLine.addSpacer();
-      const phImg = drawSpacerImage(MEDIUM_HEATMAP_WIDTH, 1);
+      placeholder.size = new Size(cardW, 0);
+      const phImg = drawSpacerImage(heatmapW, 1);
       const phImgEl = placeholder.addImage(phImg);
-      phImgEl.imageSize = new Size(MEDIUM_HEATMAP_WIDTH, 1);
+      phImgEl.imageSize = new Size(heatmapW, 1);
       phImgEl.resizable = true;
     }
 
@@ -723,7 +768,7 @@ function buildMediumWidget(w, titleText, meta, pal) {
   }
 }
 
-function buildLargeWidget(w, titleText, meta, pal) {
+function buildLargeWidget(w, titleText, meta, pal, metrics) {
   w.setPadding(12, 14, 12, 14);
   addHeader(w, titleText, meta, pal, false);
   w.addSpacer(8);
@@ -747,6 +792,8 @@ function buildLargeWidget(w, titleText, meta, pal) {
   }
 
   const tight = visible.length >= 6;
+  const fullCardW = metrics.wideW - 28;
+  const heatmapW = Math.max(220, fullCardW - 20);
   for (let i = 0; i < visible.length; i += 1) {
     const item = visible[i];
     const norm = normalizeStatus(item.status);
@@ -755,6 +802,7 @@ function buildLargeWidget(w, titleText, meta, pal) {
     card.layoutVertically();
     card.cornerRadius = 9;
     card.setPadding(tight ? 6 : 8, 10, tight ? 6 : 8, 10);
+    card.size = new Size(fullCardW, 0);
     card.backgroundColor =
       norm === "degraded" ? pal.cardWarn : norm === "offline" ? pal.cardErr : pal.card;
 
@@ -815,9 +863,9 @@ function buildLargeWidget(w, titleText, meta, pal) {
 
     card.addSpacer(tight ? 4 : 5);
 
-    const img = drawHeatmapImage(item.ring24h, LARGE_HEATMAP_WIDTH, tight ? 6 : 8, pal);
+    const img = drawHeatmapImage(item.ring24h, heatmapW, tight ? 6 : 8, pal);
     const imgEl = card.addImage(img);
-    imgEl.imageSize = new Size(LARGE_HEATMAP_WIDTH, tight ? 6 : 8);
+    imgEl.imageSize = new Size(heatmapW, tight ? 6 : 8);
     imgEl.resizable = true;
 
     if (i < visible.length - 1) w.addSpacer(tight ? 5 : 6);
@@ -829,6 +877,7 @@ function buildLargeWidget(w, titleText, meta, pal) {
 
 function createWidget(snapshot, family, param) {
   const pal = palette();
+  const metrics = widgetMetrics();
   const meta = computeMeta(snapshot, param.filters);
   const w = new ListWidget();
   w.backgroundColor = pal.bg;
@@ -837,9 +886,9 @@ function createWidget(snapshot, family, param) {
   if (family === "small") {
     buildSmallWidget(w, param.title, meta, pal);
   } else if (family === "large") {
-    buildLargeWidget(w, param.title, meta, pal);
+    buildLargeWidget(w, param.title, meta, pal, metrics);
   } else {
-    buildMediumWidget(w, param.title, meta, pal);
+    buildMediumWidget(w, param.title, meta, pal, metrics);
   }
   return w;
 }
